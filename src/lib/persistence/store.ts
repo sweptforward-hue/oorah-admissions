@@ -117,3 +117,51 @@ export function deleteStoredStaff(id: string): void {
   const all = getStoredStaff().filter((s) => s.id !== id && s.application_number !== id)
   writeJson('staff.json', all)
 }
+
+// Unified Store Adapter
+export function getPersistentStore() {
+  return {
+    getKids: () => getStoredCampers(),
+    addKid: (kid: PersistentKid) => saveStoredCamper(kid),
+    updateKid: (id: string, updates: Partial<PersistentKid>) => {
+      const all = getStoredCampers()
+      const idx = all.findIndex((c) => c.id === id)
+      if (idx >= 0) {
+        all[idx] = { ...all[idx], ...updates, updated_at: new Date().toISOString() }
+        writeJson('campers.json', all)
+        return true
+      }
+      return false
+    },
+    deleteKid: (id: string) => deleteStoredCamper(id),
+    getStaff: () => getStoredStaff(),
+    addStaff: (s: PersistentStaff) => saveStoredStaff(s),
+    updateStaff: (id: string, updates: Partial<PersistentStaff>) => updateStoredStaff(id, updates),
+    deleteStaff: (id: string) => deleteStoredStaff(id),
+    getStatuses: () => [
+      { id: '1', name: 'Applied', color: '#3B82F6', sort_order: 1 },
+      { id: '2', name: 'Reviewing', color: '#F59E0B', sort_order: 2 },
+      { id: '3', name: 'Accepted', color: '#10B981', sort_order: 3 },
+      { id: '4', name: 'Waitlisted', color: '#6B7280', sort_order: 4 },
+      { id: '5', name: 'Rejected', color: '#EF4444', sort_order: 5 },
+    ],
+    getVaadChoices: () => [
+      { id: 'v1', label: 'Approve', color: '#10B981', action: 'approve' },
+      { id: 'v2', label: 'Hold', color: '#F59E0B', action: 'hold' },
+      { id: 'v3', label: 'Decline', color: '#EF4444', action: 'decline' },
+    ],
+    getAuditLogs: () => readJson<Record<string, unknown>[]>('audit_logs.json', []),
+    addAuditLog: (log: Record<string, unknown>) => {
+      const logs = readJson<Record<string, unknown>[]>('audit_logs.json', [])
+      logs.unshift({ ...log, id: log.id || Math.random().toString(), timestamp: new Date().toISOString() })
+      writeJson('audit_logs.json', logs)
+    },
+    getCustomCollection: (name: string) => readJson<Record<string, unknown>[]>(`${name}.json`, []),
+    addToCustomCollection: (name: string, item: Record<string, unknown>) => {
+      const list = readJson<Record<string, unknown>[]>(`${name}.json`, [])
+      list.unshift(item)
+      writeJson(`${name}.json`, list)
+    },
+  }
+}
+

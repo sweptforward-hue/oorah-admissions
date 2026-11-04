@@ -1,18 +1,13 @@
-import { createBrowserClient as createSSRBrowserClient } from '@supabase/ssr'
+import { createFirestoreAdapter } from '../firebase/adapter'
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'http://localhost:54321'
-const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'public-anon-key'
-
-let browserClient: ReturnType<typeof createSSRBrowserClient> | null = null
+let browserClient: ReturnType<typeof createFirestoreAdapter> | null = null
 
 export function createBrowserClient() {
-  if (typeof window === 'undefined') {
-    return createSSRBrowserClient(supabaseUrl, supabaseKey)
-  }
   if (!browserClient) {
-    browserClient = createSSRBrowserClient(supabaseUrl, supabaseKey)
+    browserClient = createFirestoreAdapter()
   }
   return browserClient
 }
 
 export const supabase = createBrowserClient()
+export default supabase
