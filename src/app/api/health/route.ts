@@ -1,42 +1,67 @@
-import { NextResponse } from 'next/server'
-import { createServerSupabaseClient } from '@/lib/supabase/server'
+import { NextResponse } from 'next/server';
+import { COLLECTIONS } from '@/lib/firebase/collections';
+import {
+  DEFAULT_FIREBASE_PROJECT_ID,
+  getFirebaseProjectId,
+  getFirebaseStorageBucket,
+  isFirebaseClientConfigured,
+} from '@/lib/firebase/config';
+import { getAdminApp, getAdminDb } from '@/lib/firebase/server';
 
-export const dynamic = 'force-dynamic'
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const startTime = Date.now()
-  let dbStatus = 'unconfigured'
-  let dbLatencyMs: number | null = null
+  const startTime = Date.now();
+  const projectId = getFirebaseProjectId();
+  const storageBucket = getFirebaseStorageBucket();
+  const clientConfigured = isFirebaseClientConfigured();
+
+  let adminInitialized = false;
+  let firestoreStatus = 'unavailable';
+  let firestoreLatencyMs: number | null = null;
 
   try {
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-    const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+    const app = getAdminApp();
+    adminInitialized = Boolean(app?.name);
 
-    if (supabaseUrl && supabaseAnonKey) {
-      const supabase = createServerSupabaseClient()
-      const dbStart = Date.now()
-      const { error } = await supabase.from('years').select('id').limit(1)
-      dbLatencyMs = Date.now() - dbStart
-      dbStatus = error ? `error: ${error.message}` : 'healthy'
-    }
+    const dbStart = Date.now();
+    await getAdminDb().collection(COLLECTIONS.years).limit(1).get();
+    firestoreLatencyMs = Date.now() - dbStart;
+    firestoreStatus = 'healthy';
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err)
-    dbStatus = `exception: ${message}`
+    const message = err instanceof Error ? err.message : 'Connection failed';
+    firestoreStatus = `error: ${message.slice(0, 120)}`;
   }
 
-  const responseTimeMs = Date.now() - startTime
+  const healthy =
+    adminInitialized &&
+    firestoreStatus === 'healthy' &&
+    projectId === DEFAULT_FIREBASE_PROJECT_ID;
+  const responseTimeMs = Date.now() - startTime;
 
   return NextResponse.json(
     {
-      status: 'ok',
+      status: healthy ? 'ok' : 'degraded',
       service: 'oorah-admissions',
       version: '0.1.0',
       timestamp: new Date().toISOString(),
       uptime: process.uptime(),
       checks: {
-        database: {
-          status: dbStatus,
-          latencyMs: dbLatencyMs,
+        firebase: {
+          projectId,
+          expectedProjectId: DEFAULT_FIREBASE_PROJECT_ID,
+          projectMatchesExpected: projectId === DEFAULT_FIREBASE_PROJECT_ID,
+          clientConfigured,
+          adminInitialized,
+          storageBucket,
+        },
+        firestore: {
+          status: firestoreStatus,
+          latencyMs: firestoreLatencyMs,
+        },
+        ai: {
+          model: 'gemini-3.8-flash',
+          configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
         },
         server: {
           status: 'healthy',
@@ -45,10 +70,10 @@ export async function GET() {
       },
     },
     {
-      status: 200,
+      status: healthy ? 200 : 503,
       headers: {
         'Cache-Control': 'no-store, max-age=0',
       },
     }
-  )
+  );
 }

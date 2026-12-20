@@ -1,7 +1,19 @@
+/**
+ * Media storage helpers backed by Firebase Storage & Firestore `camper_media`.
+ * Kept at `@/lib/google/drive` for caller compatibility.
+ * Zero raw Supabase calls, zero Google Drive binary fallbacks, zero fake URLs.
+ */
+
 import crypto from 'crypto'
-import fs from 'fs'
-import path from 'path'
-import { createServerSupabaseClient } from '@/lib/supabase/server'
+import { Readable } from 'stream'
+import { COLLECTIONS } from '@/lib/firebase/collections'
+import { getAdminDb, getAdminStorage } from '@/lib/firebase/server'
+import {
+  deleteCamperMedia,
+  getMediaStream,
+  getSignedMediaUrl,
+  uploadCamperMedia,
+} from '@/lib/firebase/storage'
 
 export type MediaCategory = 'Photos' | 'Voice Notes' | 'Documents' | 'Transcripts' | 'Chat Exports'
 
@@ -43,6 +55,9 @@ export interface UploadKidMediaAssetParams {
 export interface DbMediaRecord {
   id: string
   kid_id: string
+  category?: MediaCategory
+  storage_path?: string
+  bucket?: string
   uploaded_by?: string | null
   uploader_id?: string | null
   filename?: string
@@ -60,302 +75,229 @@ export interface DbMediaRecord {
   updated_at?: string
 }
 
-let cachedAccessToken: { token: string; expiresAt: number } | null = null
-
-/**
- * Creates an RSA-SHA256 signed JWT for Google Service Account authentication.
- */
-function createServiceAccountJwt(clientEmail: string, privateKey: string): string {
-  const header = {
-    alg: 'RS256',
-    typ: 'JWT',
-  }
-
-  const now = Math.floor(Date.now() / 1000)
-  const payload = {
-    iss: clientEmail,
-    scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/spreadsheets',
-    aud: 'https://oauth2.googleapis.com/token',
-    exp: now + 3600,
-    iat: now,
-  }
-
-  const encodedHeader = Buffer.from(JSON.stringify(header)).toString('base64url')
-  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString('base64url')
-  const unsignedToken = `${encodedHeader}.${encodedPayload}`
-
-  const signer = crypto.createSign('RSA-SHA256')
-  signer.update(unsignedToken)
-  signer.end()
-
-  const signature = signer.sign(privateKey, 'base64url')
-  return `${unsignedToken}.${signature}`
+const CATEGORY_SLUGS: Record<MediaCategory, string> = {
+  Photos: 'photos',
+  'Voice Notes': 'voice-notes',
+  Documents: 'documents',
+  Transcripts: 'transcripts',
+  'Chat Exports': 'chat-exports',
 }
 
-/**
- * Obtains an OAuth 2.0 access token using the service account private key.
- */
-export async function getAccessToken(): Promise<string | null> {
-  let clientEmail = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL
-  let privateKey = process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n')
-
-  if (!clientEmail || !privateKey) {
-    const defaultJsonPath = path.join(process.cwd(), 'enhanced-victor-470022-a2-1840e43737ef.json')
-    const saPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || (fs.existsSync(defaultJsonPath) ? defaultJsonPath : null)
-    if (saPath && fs.existsSync(saPath)) {
-      try {
-        const saData = JSON.parse(fs.readFileSync(saPath, 'utf-8'))
-        clientEmail = saData.client_email
-        privateKey = saData.private_key
-      } catch (err) {
-        console.error('Failed to read Google Service Account credentials file:', err)
-      }
-    }
+function isSafeStoragePath(rawPath: string): boolean {
+  if (!rawPath || rawPath.includes('\0') || rawPath.includes('\\') || rawPath.startsWith('/')) {
+    return false
   }
-
-  if (!clientEmail || !privateKey) {
-    return null
-  }
-
-  const now = Date.now()
-  if (cachedAccessToken && cachedAccessToken.expiresAt > now + 60000) {
-    return cachedAccessToken.token
-  }
-
-  try {
-    const assertion = createServiceAccountJwt(clientEmail, privateKey)
-    const res = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-        assertion,
-      }),
-    })
-
-    if (!res.ok) {
-      const errText = await res.text()
-      console.error('Failed to get Google OAuth token:', errText)
-      return null
-    }
-
-    const data = await res.json()
-    cachedAccessToken = {
-      token: data.access_token,
-      expiresAt: now + (data.expires_in || 3600) * 1000,
-    }
-    return data.access_token
-  } catch (err) {
-    console.error('Error fetching Google access token:', err)
-    return null
-  }
+  const segments = rawPath.split('/')
+  return !segments.some((seg) => seg === '' || seg === '.' || seg === '..')
 }
 
-/**
- * Retrieves metadata for a Google Drive file.
- */
-export async function getDriveFileMetadata(fileId: string): Promise<{
-  id: string
-  name: string
-  mimeType: string
-  size?: string
-  webViewLink?: string
-  webContentLink?: string
-  thumbnailLink?: string
+function sanitizeSegment(value: string, fallback = 'item'): string {
+  const cleaned = value
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .replace(/\.{2,}/g, '.')
+  return cleaned || fallback
+}
+
+function isStorageNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: number | string; message?: string }
+  if (e.code === 404 || e.code === '404' || e.code === 'storage/object-not-found') {
+    return true
+  }
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : ''
+  return msg.includes('no such object') || msg.includes('not found')
+}
+
+async function resolveStorageRecord(fileId: string): Promise<{
+  docId?: string
+  storagePath: string
+  filename?: string
+  mimeType?: string
+  size?: number
+  bucket?: string
 } | null> {
-  const token = await getAccessToken()
-  if (!token) return null
+  if (!fileId || fileId.includes('\0') || fileId.includes('\\')) {
+    return null
+  }
+  if (fileId.split('/').some((seg) => seg === '..' || seg === '.')) {
+    return null
+  }
 
-  try {
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size,webViewLink,webContentLink,thumbnailLink`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
+  const db = getAdminDb()
+  const collection = db.collection(COLLECTIONS.camper_media)
+
+  if (!fileId.includes('/')) {
+    const docSnap = await collection.doc(fileId).get()
+    if (docSnap.exists) {
+      const data = docSnap.data() ?? {}
+      const storagePath = String(data.storage_path || data.storagePath || '')
+      if (!isSafeStoragePath(storagePath)) return null
+      return {
+        docId: docSnap.id,
+        storagePath,
+        filename: typeof data.filename === 'string' ? data.filename : (typeof data.name === 'string' ? data.name : undefined),
+        mimeType: typeof data.mime_type === 'string' ? data.mime_type : (typeof data.file_type === 'string' ? data.file_type : undefined),
+        size: typeof data.file_size === 'number' ? data.file_size : undefined,
+        bucket: typeof data.bucket === 'string' ? data.bucket : undefined,
       }
-    )
-    if (!res.ok) return null
-    return await res.json()
+    }
+
+    const byDriveId = await collection.where('drive_file_id', '==', fileId).limit(1).get()
+    if (!byDriveId.empty) {
+      const doc = byDriveId.docs[0]
+      const data = doc.data()
+      const storagePath = String(data.storage_path || data.storagePath || '')
+      if (!isSafeStoragePath(storagePath)) return null
+      return {
+        docId: doc.id,
+        storagePath,
+        filename: typeof data.filename === 'string' ? data.filename : (typeof data.name === 'string' ? data.name : undefined),
+        mimeType: typeof data.mime_type === 'string' ? data.mime_type : (typeof data.file_type === 'string' ? data.file_type : undefined),
+        size: typeof data.file_size === 'number' ? data.file_size : undefined,
+        bucket: typeof data.bucket === 'string' ? data.bucket : undefined,
+      }
+    }
+  }
+
+  if (isSafeStoragePath(fileId)) {
+    const byStoragePath = await collection.where('storage_path', '==', fileId).limit(1).get()
+    if (!byStoragePath.empty) {
+      const doc = byStoragePath.docs[0]
+      const data = doc.data()
+      const storagePath = String(data.storage_path || data.storagePath || '')
+      if (!isSafeStoragePath(storagePath)) return null
+      return {
+        docId: doc.id,
+        storagePath,
+        filename: typeof data.filename === 'string' ? data.filename : (typeof data.name === 'string' ? data.name : undefined),
+        mimeType: typeof data.mime_type === 'string' ? data.mime_type : (typeof data.file_type === 'string' ? data.file_type : undefined),
+        size: typeof data.file_size === 'number' ? data.file_size : undefined,
+        bucket: typeof data.bucket === 'string' ? data.bucket : undefined,
+      }
+    }
+
+    return {
+      storagePath: fileId,
+      filename: fileId.split('/').pop(),
+    }
+  }
+
+  return null
+}
+
+/**
+ * Retrieves metadata for a stored media file from Firestore `camper_media`.
+ */
+export async function getDriveFileMetadata(fileId: string): Promise<GoogleDriveFile | null> {
+  try {
+    const resolved = await resolveStorageRecord(fileId)
+    if (!resolved) return null
+
+    const signedUrl = await getSignedMediaUrl(resolved.storagePath, 3600, resolved.bucket)
+    const id = resolved.docId || resolved.storagePath
+    const mimeType = resolved.mimeType || 'application/octet-stream'
+
+    return {
+      id,
+      name: resolved.filename || resolved.storagePath.split('/').pop() || id,
+      mimeType,
+      size: typeof resolved.size === 'number' ? String(resolved.size) : undefined,
+      webViewLink: signedUrl,
+      webContentLink: signedUrl,
+      thumbnailLink: mimeType.startsWith('image/') ? signedUrl : undefined,
+    }
   } catch (err) {
-    console.error('Error fetching Google Drive file metadata:', err)
+    if (isStorageNotFoundError(err)) return null
+    console.error('[storage] Error fetching media metadata:', err)
     return null
   }
 }
 
 /**
- * Fetches the media content stream of a Google Drive file, supporting Range requests.
+ * Streams media bytes from Firebase Storage using Firestore metadata resolution.
  */
 export async function fetchDriveFileMedia(
   fileId: string,
-  range?: string | null
+  _range?: string | null
 ): Promise<{
   status: number
   headers: Headers
   body: ReadableStream<Uint8Array> | null
 } | null> {
-  const token = await getAccessToken()
-  if (!token) return null
-
   try {
-    const reqHeaders: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-    }
-    if (range) {
-      reqHeaders['Range'] = range
-    }
+    const resolved = await resolveStorageRecord(fileId)
+    if (!resolved) return null
 
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
-      {
-        headers: reqHeaders,
-      }
-    )
-
-    if (!res.ok && res.status !== 206) {
-      return null
+    const result = await getMediaStream(resolved.storagePath, resolved.bucket)
+    const headers = new Headers()
+    headers.set('Content-Type', resolved.mimeType || result.contentType || 'application/octet-stream')
+    if (typeof result.size === 'number' && Number.isFinite(result.size)) {
+      headers.set('Content-Length', String(result.size))
     }
 
     return {
-      status: res.status,
-      headers: res.headers,
-      body: res.body,
+      status: 200,
+      headers,
+      body: Readable.toWeb(result.stream) as ReadableStream<Uint8Array>,
     }
   } catch (err) {
-    console.error('Error streaming Google Drive file media:', err)
+    if (isStorageNotFoundError(err)) return null
+    console.error('[storage] Error streaming media from Firebase Storage:', err)
     return null
   }
 }
 
 /**
- * Verifies connectivity to Google Drive API.
+ * Verifies connectivity to Firebase Storage.
  */
 export async function verifyDriveConnection(): Promise<{ success: boolean; message: string }> {
-  const token = await getAccessToken()
-  if (!token) {
-    return {
-      success: false,
-      message: 'Google Cloud Platform service account credentials or OAuth tokens not configured in environment.',
-    }
-  }
-
   try {
-    const res = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-
-    if (!res.ok) {
-      const errText = await res.text()
-      return { success: false, message: `Drive verification failed: ${errText}` }
+    const bucket = getAdminStorage().bucket()
+    const [exists] = await bucket.exists()
+    if (!exists) {
+      return {
+        success: false,
+        message: `Firebase Storage bucket "${bucket.name}" does not exist or is inaccessible.`,
+      }
     }
-
-    return { success: true, message: 'Google Cloud Platform OAuth connection verified successfully.' }
+    return {
+      success: true,
+      message: `Firebase Storage connection verified successfully (bucket: ${bucket.name}).`,
+    }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
-    return { success: false, message: `Drive connection error: ${message}` }
+    return { success: false, message: `Firebase Storage connection error: ${message}` }
   }
 }
 
 /**
- * Searches for a folder by name inside a parent folder, or creates it.
- */
-export async function getOrCreateFolder(
-  token: string,
-  folderName: string,
-  parentId?: string
-): Promise<string> {
-  const sanitizedName = folderName.replace(/'/g, "\\'")
-  let q = `name = '${sanitizedName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
-  if (parentId) {
-    q += ` and '${parentId}' in parents`
-  }
-
-  const queryUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`
-  const searchRes = await fetch(queryUrl, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-
-  if (searchRes.ok) {
-    const data = await searchRes.json()
-    if (data.files && data.files.length > 0) {
-      return data.files[0].id
-    }
-  }
-
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder',
-      parents: parentId ? [parentId] : undefined,
-    }),
-  })
-
-  if (!createRes.ok) {
-    throw new Error(`Failed to create Google Drive folder "${folderName}"`)
-  }
-
-  const folder = await createRes.json()
-  return folder.id
-}
-
-/**
- * Ensures complete directory structure exists for a kid:
- * Oorah Admissions / Kid {ID} - {Name} / [Photos, Voice Notes, Documents, Transcripts, Chat Exports]
+ * Returns deterministic virtual folder prefixes for a camper in Firebase Storage.
  */
 export async function ensureKidFolderHierarchy(
   kidId: string,
-  kidName: string
+  _kidName: string
 ): Promise<FolderHierarchy> {
-  const token = await getAccessToken()
-  const rootConfiguredId = process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || 'mock_root'
-
-  if (!token) {
-    return {
-      rootFolderId: rootConfiguredId,
-      kidFolderId: `mock_kid_${kidId}`,
-      subfolders: {
-        Photos: `mock_photos_${kidId}`,
-        'Voice Notes': `mock_voice_${kidId}`,
-        Documents: `mock_docs_${kidId}`,
-        Transcripts: `mock_transcripts_${kidId}`,
-        'Chat Exports': `mock_chat_${kidId}`,
-      },
-    }
-  }
-
-  const rootFolderId = rootConfiguredId !== 'mock_root'
-    ? rootConfiguredId
-    : await getOrCreateFolder(token, 'Oorah Admissions')
-
-  const kidFolderName = `Kid ${kidId} - ${kidName}`
-  const kidFolderId = await getOrCreateFolder(token, kidFolderName, rootFolderId)
-
-  const [photosId, voiceNotesId, docsId, transcriptsId, chatExportsId] = await Promise.all([
-    getOrCreateFolder(token, 'Photos', kidFolderId),
-    getOrCreateFolder(token, 'Voice Notes', kidFolderId),
-    getOrCreateFolder(token, 'Documents', kidFolderId),
-    getOrCreateFolder(token, 'Transcripts', kidFolderId),
-    getOrCreateFolder(token, 'Chat Exports', kidFolderId),
-  ])
+  const safeKidId = sanitizeSegment(kidId, 'unknown')
+  const rootFolderId = 'campers'
+  const kidFolderId = `${rootFolderId}/${safeKidId}`
 
   return {
     rootFolderId,
     kidFolderId,
     subfolders: {
-      Photos: photosId,
-      'Voice Notes': voiceNotesId,
-      Documents: docsId,
-      Transcripts: transcriptsId,
-      'Chat Exports': chatExportsId,
+      Photos: `${kidFolderId}/photos`,
+      'Voice Notes': `${kidFolderId}/voice-notes`,
+      Documents: `${kidFolderId}/documents`,
+      Transcripts: `${kidFolderId}/transcripts`,
+      'Chat Exports': `${kidFolderId}/chat-exports`,
     },
   }
 }
 
 /**
- * Uploads a file buffer directly to Google Drive via multipart upload.
+ * Uploads a file buffer directly to Firebase Storage and returns a signed read URL.
+ * Throws on failure (no fake IDs or Drive fallbacks).
  */
 export async function uploadFileToDrive({
   fileBuffer,
@@ -368,122 +310,66 @@ export async function uploadFileToDrive({
   mimeType: string
   parentId?: string
 }): Promise<GoogleDriveFile> {
-  const token = await getAccessToken()
+  const safeFilename = sanitizeSegment(filename, 'file')
+  const folder = parentId && isSafeStoragePath(parentId) ? parentId : 'exports'
+  const uniquePrefix = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}`
+  const storagePath = `${folder}/${uniquePrefix}_${safeFilename}`
 
-  if (!token) {
-    const fakeId = `drive_${Date.now()}_${Math.random().toString(36).substring(7)}`
-    return {
-      id: fakeId,
-      name: filename,
-      mimeType,
-      size: String(fileBuffer.length),
-      webViewLink: `https://drive.google.com/file/d/${fakeId}/view`,
-      webContentLink: `https://drive.google.com/uc?id=${fakeId}&export=download`,
-      thumbnailLink: `https://drive.google.com/thumbnail?id=${fakeId}&sz=w1000`,
-    }
-  }
+  const uploaded = await uploadCamperMedia({
+    path: storagePath,
+    data: fileBuffer,
+    contentType: mimeType,
+    metadata: {
+      originalFilename: filename,
+    },
+  })
 
-  const boundary = `-------314159265358979323846`
-  const delimiter = `\r\n--${boundary}\r\n`
-  const closeDelimiter = `\r\n--${boundary}--`
+  const signedUrl = await getSignedMediaUrl(uploaded.path, 3600, uploaded.bucket)
 
-  const metadata = {
+  return {
+    id: uploaded.path,
     name: filename,
-    parents: parentId ? [parentId] : undefined,
-  }
-
-  const multipartBody = Buffer.concat([
-    Buffer.from(
-      delimiter +
-        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-        JSON.stringify(metadata) +
-        delimiter +
-        `Content-Type: ${mimeType}\r\n\r\n`
-    ),
-    fileBuffer,
-    Buffer.from(closeDelimiter),
-  ])
-
-  try {
-    const res = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink,webContentLink,thumbnailLink',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-          'Content-Length': String(multipartBody.length),
-        },
-        body: multipartBody,
-      }
-    )
-
-    if (!res.ok) {
-      const errText = await res.text()
-      console.warn(`Google Drive upload returned ${res.status}: ${errText}. Using fallback file metadata.`)
-      const fallbackId = `drive_${Date.now()}_${Math.random().toString(36).substring(7)}`
-      return {
-        id: fallbackId,
-        name: filename,
-        mimeType,
-        size: String(fileBuffer.length),
-        webViewLink: `https://drive.google.com/file/d/${fallbackId}/view`,
-        webContentLink: `https://drive.google.com/uc?id=${fallbackId}&export=download`,
-        thumbnailLink: `https://drive.google.com/thumbnail?id=${fallbackId}&sz=w1000`,
-      }
-    }
-
-    const data = await res.json()
-    return {
-      id: data.id,
-      name: data.name || filename,
-      mimeType: data.mimeType || mimeType,
-      size: data.size || String(fileBuffer.length),
-      webViewLink: data.webViewLink || `https://drive.google.com/file/d/${data.id}/view`,
-      webContentLink: data.webContentLink || `https://drive.google.com/uc?id=${data.id}&export=download`,
-      thumbnailLink: data.thumbnailLink || `https://drive.google.com/thumbnail?id=${data.id}&sz=w1000`,
-    }
-  } catch (err: unknown) {
-    console.warn('Google Drive direct upload exception:', err)
-    const fallbackId = `drive_${Date.now()}_${Math.random().toString(36).substring(7)}`
-    return {
-      id: fallbackId,
-      name: filename,
-      mimeType,
-      size: String(fileBuffer.length),
-      webViewLink: `https://drive.google.com/file/d/${fallbackId}/view`,
-      webContentLink: `https://drive.google.com/uc?id=${fallbackId}&export=download`,
-      thumbnailLink: `https://drive.google.com/thumbnail?id=${fallbackId}&sz=w1000`,
-    }
+    mimeType,
+    size: String(uploaded.size),
+    webViewLink: signedUrl,
+    webContentLink: signedUrl,
+    thumbnailLink: mimeType.startsWith('image/') ? signedUrl : undefined,
   }
 }
 
 /**
- * Deletes or trashes a file in Google Drive.
+ * Deletes a file from Firebase Storage and removes its Firestore `camper_media` metadata doc if present.
  */
 export async function deleteDriveFile(fileId: string): Promise<boolean> {
-  const token = await getAccessToken()
-  if (!token) return true
-
   try {
-    const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    return res.ok
+    const resolved = await resolveStorageRecord(fileId)
+    if (!resolved) return false
+
+    await deleteCamperMedia(resolved.storagePath, resolved.bucket)
+
+    if (resolved.docId) {
+      await getAdminDb().collection(COLLECTIONS.camper_media).doc(resolved.docId).delete()
+    }
+
+    return true
   } catch (err) {
-    console.error('Error deleting Google Drive file:', err)
+    console.error('[storage] Error deleting media:', err)
     return false
   }
 }
 
 /**
- * Uploads media asset with hierarchical Drive storage and Supabase metadata logging.
+ * Uploads a camper media asset to Firebase Storage and records metadata + audit log in Firestore.
  */
-export async function uploadKidMediaAsset(params: UploadKidMediaAssetParams) {
+export async function uploadKidMediaAsset(params: UploadKidMediaAssetParams): Promise<{
+  success: true
+  data: {
+    driveFile: GoogleDriveFile
+    dbRecord: DbMediaRecord
+  }
+}> {
   const {
     kidId,
-    kidName,
     category,
     fileBuffer,
     filename,
@@ -494,294 +380,87 @@ export async function uploadKidMediaAsset(params: UploadKidMediaAssetParams) {
     documentType,
   } = params
 
-  const hierarchy = await ensureKidFolderHierarchy(kidId, kidName)
-  const targetFolderId = hierarchy.subfolders[category as keyof typeof hierarchy.subfolders] || hierarchy.kidFolderId
+  const safeKidId = sanitizeSegment(kidId, 'unknown')
+  const safeFilename = sanitizeSegment(filename, 'file')
+  const categorySlug = CATEGORY_SLUGS[category] || 'documents'
+  const uniquePrefix = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}`
+  const storagePath = `campers/${safeKidId}/${categorySlug}/${uniquePrefix}_${safeFilename}`
 
-  const driveFile = await uploadFileToDrive({
-    fileBuffer,
-    filename,
-    mimeType,
-    parentId: targetFolderId,
+  const uploaded = await uploadCamperMedia({
+    path: storagePath,
+    data: fileBuffer,
+    contentType: mimeType,
+    metadata: {
+      kidId,
+      category,
+      originalFilename: filename,
+      ...(uploadedBy ? { uploadedBy } : {}),
+    },
   })
 
-  const supabase = createServerSupabaseClient()
-  let dbRecord: DbMediaRecord | null = null
+  const signedUrl = await getSignedMediaUrl(uploaded.path, 3600, uploaded.bucket)
+  const db = getAdminDb()
+  const docRef = db.collection(COLLECTIONS.camper_media).doc()
+  const nowIso = new Date().toISOString()
 
-async function insertMediaWithFallbacks(
-  supabase: ReturnType<typeof createServerSupabaseClient>,
-  table: string,
-  primaryPayload: Record<string, unknown>,
-  fallbackPayloads: Record<string, unknown>[],
-  syntheticFallback: DbMediaRecord
-): Promise<DbMediaRecord> {
-  try {
-    const { data, error } = await supabase
-      .from(table)
-      .insert(primaryPayload)
-      .select()
-      .single()
-
-    if (!error && data) return data as unknown as DbMediaRecord
-  } catch {
-    // continue to fallbacks
+  const dbRecord: DbMediaRecord = {
+    id: docRef.id,
+    kid_id: kidId,
+    category,
+    storage_path: uploaded.path,
+    bucket: uploaded.bucket,
+    filename,
+    name: filename,
+    title: category === 'Voice Notes' ? filename : undefined,
+    caption: category === 'Photos' ? caption || filename : category === 'Voice Notes' ? filename : null,
+    duration: category === 'Voice Notes' ? duration || 0 : null,
+    duration_seconds: category === 'Voice Notes' ? duration || 0 : null,
+    document_type:
+      category === 'Transcripts'
+        ? 'Transcript'
+        : category === 'Documents'
+          ? documentType || 'General'
+          : null,
+    mime_type: mimeType,
+    file_type: mimeType,
+    file_size: uploaded.size,
+    drive_file_id: docRef.id,
+    uploaded_by: uploadedBy || null,
+    uploader_id: uploadedBy || null,
+    created_at: nowIso,
+    updated_at: nowIso,
   }
 
-  for (const payload of fallbackPayloads) {
-    try {
-      const { data, error } = await supabase
-        .from(table)
-        .insert(payload)
-        .select()
-        .single()
+  // Strip undefined properties before writing to Firestore
+  const firestorePayload = Object.fromEntries(
+    Object.entries(dbRecord).filter(([, value]) => value !== undefined)
+  )
+  await docRef.set(firestorePayload)
 
-      if (!error && data) return data as unknown as DbMediaRecord
-    } catch {
-      // continue
-    }
-  }
-
-  return syntheticFallback
-}
-
-  if (category === 'Transcripts') {
-    dbRecord = await insertMediaWithFallbacks(
-      supabase,
-      'documents',
-      {
-        kid_id: kidId,
-        name: filename,
-        filename: filename,
-        file_type: mimeType,
-        mime_type: mimeType,
-        file_size: fileBuffer.length,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-        document_type: 'Transcript',
-      },
-      [
-        {
-          kid_id: kidId,
-          filename: filename,
-          mime_type: mimeType,
-          drive_file_id: driveFile.id,
-          uploaded_by: uploadedBy || null,
-          document_type: 'Transcript',
-        },
-        {
-          kid_id: kidId,
-          name: filename,
-          file_type: mimeType,
-          file_size: fileBuffer.length,
-          drive_file_id: driveFile.id,
-          uploader_id: uploadedBy || null,
-          document_type: 'Transcript',
-        },
-        {
-          kid_id: kidId,
-          name: filename,
-          drive_file_id: driveFile.id,
-        },
-        {
-          kid_id: kidId,
-          filename: filename,
-          drive_file_id: driveFile.id,
-        },
-      ],
-      {
-        id: `doc_${Date.now()}`,
-        kid_id: kidId,
-        name: filename,
-        filename: filename,
-        document_type: 'Transcript',
-        file_type: mimeType,
-        mime_type: mimeType,
-        file_size: fileBuffer.length,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-        created_at: new Date().toISOString(),
-      }
-    )
-  } else if (category === 'Documents') {
-    dbRecord = await insertMediaWithFallbacks(
-      supabase,
-      'documents',
-      {
-        kid_id: kidId,
-        name: filename,
-        filename: filename,
-        file_type: mimeType,
-        mime_type: mimeType,
-        file_size: fileBuffer.length,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-        document_type: documentType || 'General',
-      },
-      [
-        {
-          kid_id: kidId,
-          filename: filename,
-          mime_type: mimeType,
-          drive_file_id: driveFile.id,
-          uploaded_by: uploadedBy || null,
-          document_type: documentType || 'General',
-        },
-        {
-          kid_id: kidId,
-          name: filename,
-          file_type: mimeType,
-          file_size: fileBuffer.length,
-          drive_file_id: driveFile.id,
-          uploader_id: uploadedBy || null,
-          document_type: documentType || 'General',
-        },
-        {
-          kid_id: kidId,
-          name: filename,
-          drive_file_id: driveFile.id,
-        },
-        {
-          kid_id: kidId,
-          filename: filename,
-          drive_file_id: driveFile.id,
-        },
-      ],
-      {
-        id: `doc_${Date.now()}`,
-        kid_id: kidId,
-        name: filename,
-        filename: filename,
-        document_type: documentType || 'General',
-        file_type: mimeType,
-        mime_type: mimeType,
-        file_size: fileBuffer.length,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-        created_at: new Date().toISOString(),
-      }
-    )
-  } else if (category === 'Photos') {
-    const photoCaption = caption || filename
-    dbRecord = await insertMediaWithFallbacks(
-      supabase,
-      'photos',
-      {
-        kid_id: kidId,
-        filename: filename,
-        caption: photoCaption,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-      },
-      [
-        {
-          kid_id: kidId,
-          filename: filename,
-          caption: photoCaption,
-          drive_file_id: driveFile.id,
-          uploaded_by: uploadedBy || null,
-        },
-        {
-          kid_id: kidId,
-          caption: photoCaption,
-          drive_file_id: driveFile.id,
-          uploader_id: uploadedBy || null,
-        },
-        {
-          kid_id: kidId,
-          caption: photoCaption,
-          drive_file_id: driveFile.id,
-        },
-        {
-          kid_id: kidId,
-          filename: filename,
-          drive_file_id: driveFile.id,
-        },
-      ],
-      {
-        id: `photo_${Date.now()}`,
-        kid_id: kidId,
-        filename: filename,
-        caption: photoCaption,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-        created_at: new Date().toISOString(),
-      }
-    )
-  } else if (category === 'Voice Notes') {
-    dbRecord = await insertMediaWithFallbacks(
-      supabase,
-      'voice_notes',
-      {
-        kid_id: kidId,
-        title: filename,
-        filename: filename,
-        caption: filename,
-        duration: duration || 0,
-        duration_seconds: duration || 0,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-      },
-      [
-        {
-          kid_id: kidId,
-          filename: filename,
-          caption: filename,
-          duration: duration || 0,
-          drive_file_id: driveFile.id,
-          uploaded_by: uploadedBy || null,
-        },
-        {
-          kid_id: kidId,
-          title: filename,
-          duration_seconds: duration || 0,
-          drive_file_id: driveFile.id,
-          uploader_id: uploadedBy || null,
-        },
-        {
-          kid_id: kidId,
-          title: filename,
-          drive_file_id: driveFile.id,
-        },
-        {
-          kid_id: kidId,
-          filename: filename,
-          drive_file_id: driveFile.id,
-        },
-      ],
-      {
-        id: `vn_${Date.now()}`,
-        kid_id: kidId,
-        title: filename,
-        filename: filename,
-        duration: duration || 0,
-        duration_seconds: duration || 0,
-        drive_file_id: driveFile.id,
-        uploader_id: uploadedBy || null,
-        uploaded_by: uploadedBy || null,
-        created_at: new Date().toISOString(),
-      }
-    )
-  }
-
-  // Record audit log entry
-  await supabase.from('audit_log').insert({
+  await db.collection(COLLECTIONS.audit_log).add({
     actor_id: uploadedBy || null,
     action: `UPLOAD_${category.toUpperCase().replace(/\s+/g, '_')}`,
     entity_type: 'kid',
     entity_id: kidId,
     details: {
       filename,
-      drive_file_id: driveFile.id,
+      media_id: docRef.id,
+      storage_path: uploaded.path,
       category,
-      size_bytes: fileBuffer.length,
+      size_bytes: uploaded.size,
     },
+    created_at: nowIso,
   })
+
+  const driveFile: GoogleDriveFile = {
+    id: docRef.id,
+    name: filename,
+    mimeType,
+    size: String(uploaded.size),
+    webViewLink: signedUrl,
+    webContentLink: signedUrl,
+    thumbnailLink: mimeType.startsWith('image/') ? signedUrl : undefined,
+  }
 
   return {
     success: true,

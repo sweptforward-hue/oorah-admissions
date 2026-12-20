@@ -3,7 +3,6 @@
 import { createServerSupabaseClient, createAdminClient } from '@/lib/supabase/server'
 import { getCurrentUser, requireAdminRole } from '@/lib/auth/authorization'
 import { revalidatePath } from 'next/cache'
-import { getStoredCampers, deleteStoredCamper } from '@/lib/persistence/store'
 
 export async function deleteCamper(camperId: string) {
   try {
@@ -59,9 +58,6 @@ export async function deleteCamper(camperId: string) {
       }
     })
 
-    // Also remove from local persistent store
-    deleteStoredCamper(camperId)
-
     revalidatePath('/admin/campers')
     revalidatePath('/campers')
     return { success: true }
@@ -77,22 +73,11 @@ export async function updateCamperStatus(camperId: string, newStatusName: string
       return { success: false, error: 'Unauthorized: Authentication required' }
     }
 
-    const hasSupabaseConfig = Boolean(
-      process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-    )
-    if (!hasSupabaseConfig) {
-      revalidatePath('/admin/campers')
-      revalidatePath(`/campers/${camperId}`)
-      revalidatePath('/campers')
-      return { success: true }
-    }
-
     const supabase = createServerSupabaseClient()
 
-    // Find status_id from public.statuses
+    // Find status_id from statuses
     let statusId: string | null = null
-    const { data: statusData } = await supabase.from('statuses').select('id').eq('name', newStatusName).single()
+    const { data: statusData } = await supabase.from('statuses').select('id').eq('name', newStatusName).maybeSingle()
     if (statusData) {
       statusId = statusData.id
     } else {
@@ -101,7 +86,7 @@ export async function updateCamperStatus(camperId: string, newStatusName: string
     }
 
     // Get current status_id
-    const { data: currentKid } = await supabase.from('kids').select('status_id').eq('id', camperId).single()
+    const { data: currentKid } = await supabase.from('kids').select('status_id').eq('id', camperId).maybeSingle()
     const oldStatusId = currentKid?.status_id || null
 
     const { error } = await supabase.from('kids').update({
@@ -270,13 +255,6 @@ export async function assignCamperCohortBunk(
 }
 
 export async function getAdminCampers() {
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL
-  )
-  if (!hasSupabaseConfig) {
-    return []
-  }
-
   const supabase = createServerSupabaseClient()
   const { data, error } = await supabase
     .from('kids')
@@ -299,7 +277,7 @@ export async function getAdminCampers() {
     return []
   }
 
-  let resultList = (data || []).map((kid: any) => {
+  const resultList = (data || []).map((kid: any) => {
     const rawStatus = (kid as { statuses?: unknown }).statuses
     const statusObj = Array.isArray(rawStatus)
       ? (rawStatus[0] as { name?: string; color_hex?: string } | undefined)
@@ -311,27 +289,9 @@ export async function getAdminCampers() {
       status: statusObj?.name || 'Pending',
       statusColor: statusObj?.color_hex || '#e2e8f0',
       votingOpen: kid.voting_open ?? true,
-      createdDate: new Date(kid.created_at).toISOString().split('T')[0]
+      createdDate: kid.created_at ? new Date(kid.created_at).toISOString().split('T')[0] : ''
     }
   })
-
-  // Merge locally stored persistent campers so added campers persist after refresh
-  try {
-    const stored = getStoredCampers()
-    for (const s of stored) {
-      if (!resultList.some((r: any) => r.id === s.id || r.appNum === s.application_number)) {
-        resultList.unshift({
-          id: s.id,
-          name: s.name,
-          appNum: s.application_number,
-          status: s.status || 'New',
-          statusColor: '#3b82f6',
-          votingOpen: s.voting_open ?? true,
-          createdDate: new Date(s.created_at).toISOString().split('T')[0]
-        })
-      }
-    }
-  } catch {}
 
   return resultList
 }

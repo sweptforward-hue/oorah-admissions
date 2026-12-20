@@ -62,25 +62,6 @@ export async function createCustomField(fieldData: {
     entity_type: fieldData.entity_type || 'camper'
   }
 
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    const newField: CustomFieldDefinition = {
-      id: String(Date.now()),
-      name: fieldData.name.toLowerCase().replace(/\s+/g, '_'),
-      label: fieldData.label,
-      field_type: fieldData.field_type,
-      required: fieldData.required,
-      options: opts,
-      created_at: new Date().toISOString()
-    }
-    revalidatePath('/admin/custom-fields')
-    return newField
-  }
-
   const supabase = createServerSupabaseClient()
 
   // Try custom_fields first
@@ -130,16 +111,6 @@ export async function updateCustomField(
   }
 ) {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    revalidatePath('/admin/custom-fields')
-    return { id, ...fieldData, name: 'field_' + id }
-  }
-
   const supabase = createServerSupabaseClient()
 
   const { data, error } = await supabase
@@ -164,16 +135,6 @@ export async function updateCustomField(
 
 export async function deleteCustomField(id: string) {
   const admin = await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    revalidatePath('/admin/custom-fields')
-    return { success: true }
-  }
-
   const supabase = createServerSupabaseClient()
 
   const { error } = await supabase

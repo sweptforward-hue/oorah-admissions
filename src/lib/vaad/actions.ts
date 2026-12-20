@@ -15,21 +15,25 @@ export async function submitVote(
   });
 
   if (error) {
-    // Check if error is a known custom exception from RPC
-    if (error.message.includes('User is not an active VAAD voter')) {
+    const message = error instanceof Error
+      ? error.message
+      : String((error as { message?: unknown })?.message ?? error);
+
+    // Check if error is a known custom exception from RPC / Firestore transaction
+    if (message.includes('User is not an active VAAD voter')) {
       throw new Error('User is not authorized to vote');
     }
-    if (error.message.includes('Invalid or inactive voting choice')) {
+    if (message.includes('Invalid or inactive voting choice')) {
       throw new Error('Invalid or inactive choice');
     }
     if (
-      error.message.includes('duplicate key value violates unique constraint') ||
-      error.message.includes('already voted') ||
-      error.message.includes('Duplicate vote') ||
-      error.message.includes('vote once')
+      message.includes('duplicate key value violates unique constraint') ||
+      message.includes('already voted') ||
+      message.includes('Duplicate vote') ||
+      message.includes('vote once')
     ) {
       throw new Error('Duplicate vote: you should only be able to vote once');
     }
-    throw new Error(error.message);
+    throw new Error(message || 'Failed to submit VAAD vote');
   }
 }

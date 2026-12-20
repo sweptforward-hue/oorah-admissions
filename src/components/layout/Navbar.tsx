@@ -3,8 +3,8 @@
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useState, useEffect } from 'react'
-import { createBrowserClient } from '@/lib/supabase/client'
 import { getCurrentUser } from '@/lib/auth/authorization'
+import { signOutClient } from '@/lib/firebase/client'
 
 interface UserProfile {
   id: string
@@ -26,40 +26,25 @@ export function Navbar() {
 
     async function loadUserProfile() {
       try {
-        const supabase = createBrowserClient()
-        const { data: { user: authUser } } = await supabase.auth.getUser()
-
-        if (authUser) {
-          const isMasterAdmin = authUser.email?.toLowerCase() === 'azrielcohenca@gmail.com'
-          const { data: dbUser } = await supabase
-            .from('users')
-            .select('name, role')
-            .eq('id', authUser.id)
-            .single()
-
-          if (isMounted) {
-            setUser({
-              id: authUser.id,
-              name: dbUser?.name || authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email?.split('@')[0] || 'User',
-              email: authUser.email || '',
-              role: isMasterAdmin ? 'admin' : (dbUser?.role || 'staff'),
-              avatarUrl: authUser.user_metadata?.avatar_url,
-            })
-          }
-        } else {
-          // Check server authorization helper
-          const serverUser = await getCurrentUser()
-          if (serverUser && isMounted) {
+        const serverUser = await getCurrentUser()
+        if (isMounted) {
+          if (serverUser) {
             setUser({
               id: serverUser.id,
-              name: serverUser.full_name || (serverUser as { name?: string }).name || serverUser.email.split('@')[0],
+              name:
+                serverUser.full_name ||
+                serverUser.name ||
+                (serverUser.email ? serverUser.email.split('@')[0] : 'User'),
               email: serverUser.email,
               role: serverUser.role,
+              avatarUrl: serverUser.avatarUrl,
             })
+          } else {
+            setUser(null)
           }
         }
       } catch {
-        // Unauthenticated or offline
+        if (isMounted) setUser(null)
       } finally {
         if (isMounted) setLoading(false)
       }
@@ -70,18 +55,23 @@ export function Navbar() {
     return () => {
       isMounted = false
     }
-  }, [])
+  }, [pathname])
 
   const handleSignOut = async (e: React.MouseEvent) => {
     e.preventDefault()
     try {
-      const supabase = createBrowserClient()
-      await supabase.auth.signOut()
+      await fetch('/api/auth/session', { method: 'DELETE' })
     } catch {
-      // Ignore signOut network errors
+      // Ignore network errors while clearing session
     }
-    document.cookie = 'oorah_dev_auth=; path=/; max-age=0;'
+    try {
+      await signOutClient()
+    } catch {
+      // Ignore client sign-out errors if already signed out
+    }
+    setUser(null)
     router.push('/login')
+    router.refresh()
   }
 
   const getInitials = (name: string) => {
@@ -89,6 +79,12 @@ export function Navbar() {
     const parts = name.trim().split(/\s+/)
     if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
     return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
+  }
+
+  const formatRoleLabel = (role: string) => {
+    if (role === 'admin') return 'Master Admin'
+    if (role === 'staff') return 'Staff Member'
+    return role ? role.charAt(0).toUpperCase() + role.slice(1) : 'Viewer'
   }
 
   const navLinks = [
@@ -168,7 +164,7 @@ export function Navbar() {
                   <div className="hidden sm:block text-xs">
                     <div className="font-semibold text-gray-800">{user.name}</div>
                     <div className="text-gray-500 capitalize">
-                      {user.role === 'admin' ? 'Master Admin' : 'Staff Member'}
+                      {formatRoleLabel(user.role)}
                     </div>
                   </div>
                 </div>

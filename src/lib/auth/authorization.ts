@@ -1,46 +1,101 @@
 'use server'
 
-import { createServerSupabaseClient } from '@/lib/supabase/server'
 import { cookies } from 'next/headers'
+import { getAdminDb, verifySessionCookie } from '@/lib/firebase/server'
+import { COLLECTIONS, SESSION_COOKIE_NAME } from '@/lib/firebase/collections'
 
-export async function getCurrentUser() {
+const MASTER_ADMIN_EMAIL = 'azrielcohenca@gmail.com'
+
+export interface AuthUser {
+  id: string
+  role: string
+  active: boolean
+  full_name: string
+  name: string
+  email: string
+  avatarUrl?: string
+}
+
+export async function getCurrentUser(): Promise<AuthUser | null> {
   const cookieStore = await cookies()
-  const devAuth = cookieStore.get('oorah_dev_auth')?.value
-  if (devAuth === 'admin' || devAuth === 'staff') {
-    return {
-      id: '00000000-0000-0000-0000-000000000000',
-      role: devAuth,
-      active: true,
-      full_name: devAuth === 'admin' ? 'Azriel Cohenca' : 'Staff Member',
-      email: devAuth === 'admin' ? 'admin@oorah.org' : 'staff@oorah.org',
-    }
-  }
+  const sessionCookie = cookieStore.get(SESSION_COOKIE_NAME)?.value
 
-  const supabase = await createServerSupabaseClient()
-
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) {
-    // In local development / test without active Supabase Auth session:
-    if (process.env.NODE_ENV === 'test') {
-      const { data: dbUser } = await supabase.from('users').select('*').limit(1).single()
-      if (dbUser) return dbUser
-      return { id: '00000000-0000-0000-0000-000000000000', role: 'admin', active: true, full_name: 'Master Admin', email: 'admin@oorah.org' }
-    }
+  if (!sessionCookie) {
     return null
   }
 
-  const { data: dbUser } = await supabase.from('users').select('*').eq('id', user.id).single()
-  const isMasterAdmin = user.email?.toLowerCase() === 'azrielcohenca@gmail.com'
-  return dbUser || {
-    id: user.id,
-    role: isMasterAdmin ? 'admin' : 'staff',
+  const decoded = await verifySessionCookie(sessionCookie, true)
+  if (!decoded) {
+    return null
+  }
+
+  const email = (decoded.email || '').trim()
+  const isMasterAdmin =
+    decoded.email_verified === true && email.toLowerCase() === MASTER_ADMIN_EMAIL
+  const fallbackName =
+    (typeof decoded.name === 'string' && decoded.name.trim()) ||
+    (email ? email.split('@')[0] : 'User')
+  const fallbackAvatar =
+    typeof decoded.picture === 'string' ? decoded.picture : undefined
+
+  try {
+    const userDoc = await getAdminDb()
+      .collection(COLLECTIONS.users)
+      .doc(decoded.uid)
+      .get()
+
+    if (userDoc.exists) {
+      const data = userDoc.data() || {}
+      if (data.active === false) {
+        return null
+      }
+
+      const resolvedName =
+        (typeof data.full_name === 'string' && data.full_name.trim()) ||
+        (typeof data.name === 'string' && data.name.trim()) ||
+        fallbackName
+      const resolvedEmail =
+        (typeof data.email === 'string' && data.email.trim()) || email
+      const resolvedRole = isMasterAdmin
+        ? 'admin'
+        : typeof data.role === 'string' && data.role.trim()
+          ? data.role.trim()
+          : 'viewer'
+      const resolvedAvatar =
+        typeof data.avatar_url === 'string' && data.avatar_url.trim()
+          ? data.avatar_url.trim()
+          : fallbackAvatar
+
+      return {
+        id: decoded.uid,
+        role: resolvedRole,
+        active: data.active !== false,
+        full_name: resolvedName,
+        name: resolvedName,
+        email: resolvedEmail,
+        ...(resolvedAvatar ? { avatarUrl: resolvedAvatar } : {}),
+      }
+    }
+  } catch (err) {
+    console.error('[auth/authorization] Failed to load user doc:', err)
+    // Fail closed for non-master-admin users when Firestore lookup fails
+    if (!isMasterAdmin) {
+      return null
+    }
+  }
+
+  return {
+    id: decoded.uid,
+    role: isMasterAdmin ? 'admin' : 'viewer',
     active: true,
-    full_name: user.user_metadata?.full_name || user.user_metadata?.name || user.email?.split('@')[0] || 'User',
-    email: user.email || '',
+    full_name: fallbackName,
+    name: fallbackName,
+    email,
+    ...(fallbackAvatar ? { avatarUrl: fallbackAvatar } : {}),
   }
 }
 
-export async function requireAdminRole() {
+export async function requireAdminRole(): Promise<AuthUser> {
   const user = await getCurrentUser()
   if (!user || user.role !== 'admin' || user.active === false) {
     throw new Error('Unauthorized: Admin role required')

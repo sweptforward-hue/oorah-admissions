@@ -1,0 +1,84 @@
+# Firebase App Hosting configuration for Oorah Admissions
+# Docs: https://firebase.google.com/docs/app-hosting/configure
+#
+# IMPORTANT: Never commit real secret values to this file.
+# Create secrets in Cloud Secret Manager before deploying:
+#   npx firebase-tools@latest apphosting:secrets:set <SECRET_NAME>
+#   npx firebase-tools@latest apphosting:secrets:grantaccess <SECRET_NAME> --backend oorah-admissions
+
+runConfig:
+  cpu: 1
+  memoryMiB: 1024
+  minInstances: 0
+  maxInstances: 10
+  concurrency: 80
+
+env:
+  # Public Firebase Web SDK configuration (available at build & runtime)
+  - variable: NEXT_PUBLIC_FIREBASE_PROJECT_ID
+    value: enhanced-victor-470022-a2
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN
+    value: enhanced-victor-470022-a2.firebaseapp.com
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET
+    value: enhanced-victor-470022-a2.firebasestorage.app
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_API_KEY
+    secret: NEXT_PUBLIC_FIREBASE_API_KEY
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID
+    secret: NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_APP_ID
+    secret: NEXT_PUBLIC_FIREBASE_APP_ID
+    availability:
+      - BUILD
+      - RUNTIME
+
+  # Public App URL (update to custom domain or App Hosting rollout URL after first deploy)
+  - variable: NEXT_PUBLIC_APP_URL
+    value: https://oorah-admissions--enhanced-victor-470022-a2.us-central1.hosted.app
+    availability:
+      - BUILD
+      - RUNTIME
+
+  # Server-side Firebase Admin configuration (runtime only)
+  - variable: FIREBASE_PROJECT_ID
+    value: enhanced-victor-470022-a2
+    availability:
+      - RUNTIME
+
+  # Note: On Firebase App Hosting, Application Default Credentials (ADC) are provided
+  # automatically by the Cloud Run backend service account. These Secret Manager entries
+  # are included for explicit service-account signing (e.g., signed URLs / custom tokens).
+  - variable: FIREBASE_CLIENT_EMAIL
+    secret: FIREBASE_CLIENT_EMAIL
+    availability:
+      - RUNTIME
+
+  - variable: FIREBASE_PRIVATE_KEY
+    secret: FIREBASE_PRIVATE_KEY
+    availability:
+      - RUNTIME
+
+  # Gemini AI (server-side only, runtime only)
+  - variable: GEMINI_API_KEY
+    secret: GEMINI_API_KEY
+    availability:
+      - RUNTIME

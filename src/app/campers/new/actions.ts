@@ -3,13 +3,12 @@
 import { createClient, createAdminClient } from "@/lib/supabase/server"
 import { redirect } from "next/navigation"
 import { revalidatePath } from "next/cache"
-import { saveStoredCamper } from "@/lib/persistence/store"
 
 export async function createCamper(formData: FormData) {
   const supabase = await createClient()
 
-  const name = formData.get("name") as string
-  const applicationNumber = formData.get("applicationNumber") as string
+  const name = (formData.get("name") as string)?.trim()
+  const applicationNumber = (formData.get("applicationNumber") as string)?.trim()
 
   if (!name || !applicationNumber) {
     return { error: "Name and Application Number are required" }
@@ -17,30 +16,27 @@ export async function createCamper(formData: FormData) {
 
   // First get the default status ID (usually 'New')
   let statusId: string | undefined
-  try {
-    const { data: statusData } = await supabase
+  const { data: statusData } = await supabase
+    .from('statuses')
+    .select('id')
+    .eq('name', 'New')
+    .maybeSingle()
+
+  statusId = statusData?.id
+
+  if (!statusId) {
+    const { data: anyStatus } = await supabase
       .from('statuses')
       .select('id')
-      .eq('name', 'New')
+      .limit(1)
       .maybeSingle()
+    statusId = anyStatus?.id
+  }
 
-    statusId = statusData?.id
+  // Create the kid record in Firestore
+  let createdRecord: { id: string } | null = null
+  let insertError: string | null = null
 
-    if (!statusId) {
-      const { data: anyStatus } = await supabase
-        .from('statuses')
-        .select('id')
-        .limit(1)
-        .maybeSingle()
-      statusId = anyStatus?.id
-    }
-  } catch {}
-
-  const nowIso = new Date().toISOString()
-  const fallbackId = `k-${Date.now()}`
-
-  // Create the kid record in Supabase
-  let createdRecord = null
   try {
     let insertResult = await supabase
       .from('kids')
@@ -48,13 +44,19 @@ export async function createCamper(formData: FormData) {
         {
           name,
           application_number: applicationNumber,
-          status_id: statusId
+          status_id: statusId,
+          voting_open: true,
         }
       ])
       .select()
       .single()
 
-    if (insertResult.error && (insertResult.error.message.includes('row-level security') || insertResult.error.code === '42501' || insertResult.error.code === 'PGRST116')) {
+    if (
+      insertResult.error &&
+      (insertResult.error.message.includes('row-level security') ||
+        insertResult.error.code === '42501' ||
+        insertResult.error.code === 'PGRST116')
+    ) {
       const adminSupabase = createAdminClient()
       insertResult = await adminSupabase
         .from('kids')
@@ -62,34 +64,28 @@ export async function createCamper(formData: FormData) {
           {
             name,
             application_number: applicationNumber,
-            status_id: statusId
+            status_id: statusId,
+            voting_open: true,
           }
         ])
         .select()
         .single()
     }
 
-    if (!insertResult.error && insertResult.data) {
+    if (insertResult.error) {
+      insertError = insertResult.error.message
+    } else if (insertResult.data?.id) {
       createdRecord = insertResult.data
     }
   } catch (err) {
-    console.warn("Supabase insert exception, persisting to server store:", err)
+    insertError = (err as Error)?.message || "Failed to create camper"
   }
 
-  // Ensure 100% persistent storage so refresh never loses the newly added kid
-  const finalId = createdRecord?.id || fallbackId
-  saveStoredCamper({
-    id: finalId,
-    name,
-    application_number: applicationNumber,
-    status_id: statusId,
-    status: 'New',
-    voting_open: true,
-    created_at: createdRecord?.created_at || nowIso,
-    updated_at: createdRecord?.updated_at || nowIso,
-  })
+  if (!createdRecord) {
+    return { error: insertError || "Failed to create camper record in database" }
+  }
 
   revalidatePath('/campers')
   revalidatePath('/admin/campers')
-  redirect(`/campers/${finalId}`)
+  redirect(`/campers/${createdRecord.id}`)
 }

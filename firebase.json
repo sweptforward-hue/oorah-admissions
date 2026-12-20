@@ -6,6 +6,24 @@
   "storage": {
     "rules": "storage.rules"
   },
+  "apphosting": {
+    "backendId": "oorah-admissions",
+    "rootDir": "/",
+    "ignore": [
+      "node_modules",
+      ".git",
+      ".next",
+      "firebase-debug.log",
+      "firebase-debug.*.log",
+      "functions",
+      "screenshots",
+      "audit_evidence",
+      "tests",
+      "*.png",
+      "*.ipynb",
+      "*-1840e43737ef.json"
+    ]
+  },
   "emulators": {
     "auth": {
       "port": 9099

@@ -17,15 +17,6 @@ export interface ClientCategory {
 }
 
 export async function getClientCategories(includeInactive = false): Promise<ClientCategory[]> {
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig && process.env.NODE_ENV !== 'test') {
-    return []
-  }
-
   try {
     const supabase = createServerSupabaseClient()
     let query = supabase
@@ -39,14 +30,18 @@ export async function getClientCategories(includeInactive = false): Promise<Clie
 
     const { data, error } = await query
 
-    if (error || !data || data.length === 0) {
+    if (error) {
+      throw new Error(`Failed to fetch client categories: ${error.message}`)
+    }
+
+    if (!data || data.length === 0) {
       return []
     }
 
     return data
   } catch (err) {
     console.error('Error fetching client categories:', err)
-    return []
+    throw err
   }
 }
 
@@ -61,31 +56,10 @@ export async function createClientCategory(data: {
   color?: string
 }) {
   const admin = await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
   const categoryName = data.name.trim()
   const categoryCode = data.code ? data.code.trim() : null
   const categoryDesc = data.description ? data.description.trim() : null
   const categoryColor = data.color || '#3b82f6'
-
-  if (!hasSupabaseConfig) {
-    const newCategory: ClientCategory = {
-      id: String(Date.now()),
-      name: categoryName,
-      code: categoryCode,
-      description: categoryDesc,
-      color: categoryColor,
-      is_active: true,
-      sort_order: 10,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    }
-    revalidatePath('/admin/client-categories')
-    return newCategory
-  }
 
   const supabase = createServerSupabaseClient()
 
@@ -144,16 +118,6 @@ export async function updateClientCategory(
   }>
 ) {
   const admin = await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    revalidatePath('/admin/client-categories')
-    return { id, ...data }
-  }
-
   const supabase = createServerSupabaseClient()
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -194,16 +158,6 @@ export async function updateClientCategory(
 
 export async function deleteClientCategory(id: string) {
   const admin = await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    revalidatePath('/admin/client-categories')
-    return { success: true }
-  }
-
   const supabase = createServerSupabaseClient()
 
   const { error } = await supabase

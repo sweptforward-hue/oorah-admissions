@@ -1,78 +1,524 @@
 rules_version = '2';
+
+// ===============================================================
+// Oorah Admissions — Cloud Firestore Security Rules (Prototype)
+// ===============================================================
+// Target project: enhanced-victor-470022-a2
+//
+// Assumed Data Model
+// ------------------
+// Collection: users/{userId}
+//   - id / uid: string (immutable)
+//   - email: string (required, immutable for non-admins)
+//   - display_name / name: string (optional, <= 120 chars)
+//   - photo_url / avatar_url: string (optional, <= 500 chars)
+//   - role: string (enum: 'admin' | 'staff' | 'vaad' | 'viewer', immutable for non-admins)
+//   - is_admin: bool (optional, immutable for non-admins)
+//   - active: bool (default true, immutable for non-admins)
+//   - vaad_session: string | list | null (optional, immutable for non-admins)
+//   - created_at: timestamp | string (immutable)
+//   - updated_at: timestamp | string (optional)
+//
+// Collection: staff/{staffId}
+//   - email, name, role, session_scope, active, created_at, updated_at
+//
+// Collection: vaad_members/{memberId}
+//   - email, name, session ('A' | 'B' | 'both'), active, created_at, updated_at
+//
+// Reference collections (read: active users, write: admin):
+//   - client_categories, years, sessions, statuses, vaad_choices,
+//     custom_fields, custom_field_definitions
+//
+// Admissions core collections (read: active staff/vaad/admin, write: active staff/admin):
+//   - campers, camper_years, camper_media, bunk_assignments,
+//     custom_field_values, status_history, exports
+//   - Legacy adapter collections: kids, kid_contacts, kid_custom_fields,
+//     kid_documents, kid_notes, kid_photos, kid_transcripts, kid_voice_notes,
+//     contacts, documents, notes, photos, transcripts, voice_notes, messages
+//
+// Collection: camper_messages/{messageId} (and legacy chat_messages/{messageId})
+//   - camper_id / kid_id: string
+//   - author_id / sender_id / user_id: string (matches request.auth.uid on create)
+//   - body / content / text: string (<= 10000 chars)
+//   - created_at: timestamp | string (immutable)
+//
+// Collection: vaad_votes/{voteId}
+//   - camper_id / kid_id: string
+//   - session_id / session: string
+//   - voter_id / user_id: string (matches request.auth.uid for non-admins)
+//   - choice / vote / choice_id: string (<= 100 chars)
+//   - notes / comment: string (optional, <= 5000 chars)
+//   - created_at / updated_at: timestamp | string
+//
+// Collection: audit_log/{logId}  (canonical, append-only)
+//   - actor_id / user_id: string
+//   - action: string (<= 200 chars)
+//   - entity_type: string (optional, <= 100 chars)
+//   - entity_id: string (optional, <= 200 chars)
+//   - metadata: map (optional)
+//   - created_at: timestamp | string
+//
+// Collection: notifications/{notificationId}
+//   - user_id: string (recipient UID)
+//   - title / message / body: string
+//   - read: bool
+//   - created_at: timestamp | string
+//
+// Collections: ai_conversations/{convId}, ai_messages/{msgId}
+//   - user_id: string (owner UID)
+//   - conversation_id: string (for ai_messages)
+//   - role / content: string (<= 20000 chars)
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Helper functions
+
+    // ---------------------------------------------------------------
+    // Helper Functions
+    // ---------------------------------------------------------------
     function isAuthenticated() {
       return request.auth != null;
     }
-    
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasUserDoc() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
     function getUserData() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
-    
+
+    // Enforce active != false on both custom claims and user document
+    function isActiveUser() {
+      return isAuthenticated() &&
+        request.auth.token.get('active', true) != false &&
+        (!hasUserDoc() || getUserData().get('active', true) != false);
+    }
+
+    function tokenEmailLower() {
+      return request.auth.token.get('email', '').lower();
+    }
+
+    function isMasterAdmin() {
+      return isActiveUser() &&
+        request.auth.token.get('email_verified', false) == true &&
+        tokenEmailLower() == 'azrielcohenca@gmail.com';
+    }
+
+    function getRole() {
+      return request.auth.token.get('role', null) != null
+        ? request.auth.token.role
+        : (hasUserDoc() ? getUserData().get('role', 'viewer') : 'viewer');
+    }
+
     function isAdmin() {
-      return isAuthenticated() && (
-        request.auth.token.role == 'admin' ||
-        request.auth.token.email == 'azrielcohenca@gmail.com' ||
-        getUserData().role == 'admin'
+      return isActiveUser() && (
+        isMasterAdmin() ||
+        request.auth.token.get('is_admin', false) == true ||
+        request.auth.token.get('role', '') == 'admin' ||
+        (hasUserDoc() && (
+          getUserData().get('is_admin', false) == true ||
+          getUserData().get('role', '') == 'admin'
+        ))
       );
     }
-    
+
     function isStaff() {
-      return isAuthenticated() && (
+      return isActiveUser() && (
         isAdmin() ||
-        request.auth.token.role == 'staff' ||
-        getUserData().role == 'staff'
+        getRole() in ['staff', 'head_staff', 'office', 'admin']
       );
     }
 
-    // Users Collection
-    match /users/{userId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin() || (isAuthenticated() && request.auth.uid == userId);
+    function isVaad() {
+      return isActiveUser() && (
+        isAdmin() ||
+        getRole() in ['vaad', 'vaad_member', 'admin'] ||
+        (hasUserDoc() && getUserData().get('vaad_session', null) != null)
+      );
     }
 
-    // Kids / Campers Collection
-    match /kids/{kidId} {
-      allow read: if isStaff();
+    function isStaffOrVaad() {
+      return isStaff() || isVaad();
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidOptionalStringVal(data, field, maxLen) {
+      return !(field in data) || data[field] == null ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // ---------------------------------------------------------------
+    // Domain Validators
+    // ---------------------------------------------------------------
+    function isValidUserSelfCreate(data) {
+      return !data.keys().hasAny(['is_admin', 'vaad_session']) &&
+        data.get('role', 'viewer') == 'viewer' &&
+        data.get('active', true) == true &&
+        (tokenEmailLower() == '' || data.get('email', tokenEmailLower()).lower() == tokenEmailLower()) &&
+        isValidOptionalStringVal(data, 'display_name', 120) &&
+        isValidOptionalStringVal(data, 'name', 120) &&
+        isValidOptionalStringVal(data, 'photo_url', 500) &&
+        isValidOptionalStringVal(data, 'avatar_url', 500);
+    }
+
+    function isValidUserSelfUpdate(data) {
+      return areImmutableFieldsUnchanged([
+          'role',
+          'is_admin',
+          'active',
+          'vaad_session',
+          'email',
+          'id',
+          'uid',
+          'created_at'
+        ]) &&
+        isValidOptionalStringVal(data, 'display_name', 120) &&
+        isValidOptionalStringVal(data, 'name', 120) &&
+        isValidOptionalStringVal(data, 'photo_url', 500) &&
+        isValidOptionalStringVal(data, 'avatar_url', 500);
+    }
+
+    function isValidAdminUserWrite(data) {
+      return data.get('role', 'viewer') in ['admin', 'staff', 'head_staff', 'office', 'vaad', 'vaad_member', 'viewer'] &&
+        isValidOptionalStringVal(data, 'email', 254) &&
+        isValidOptionalStringVal(data, 'display_name', 120) &&
+        isValidOptionalStringVal(data, 'name', 120);
+    }
+
+    function isValidCamperMessage(data) {
+      return isValidOptionalStringVal(data, 'body', 10000) &&
+        isValidOptionalStringVal(data, 'content', 10000) &&
+        isValidOptionalStringVal(data, 'text', 10000) &&
+        isValidOptionalStringVal(data, 'message', 10000) &&
+        data.get('user_id', request.auth.uid) == request.auth.uid &&
+        data.get('author_id', request.auth.uid) == request.auth.uid &&
+        data.get('sender_id', request.auth.uid) == request.auth.uid;
+    }
+
+    function isValidVaadVote(data) {
+      return isValidOptionalStringVal(data, 'choice', 100) &&
+        isValidOptionalStringVal(data, 'vote', 100) &&
+        isValidOptionalStringVal(data, 'choice_id', 100) &&
+        isValidOptionalStringVal(data, 'notes', 5000) &&
+        isValidOptionalStringVal(data, 'comment', 5000) &&
+        (isAdmin() || (
+          data.get('voter_id', request.auth.uid) == request.auth.uid &&
+          data.get('user_id', request.auth.uid) == request.auth.uid
+        ));
+    }
+
+    function isValidAuditLog(data) {
+      return isValidOptionalStringVal(data, 'action', 200) &&
+        isValidOptionalStringVal(data, 'entity_type', 100) &&
+        isValidOptionalStringVal(data, 'entity_id', 200) &&
+        isValidOptionalStringVal(data, 'description', 2000) &&
+        (isAdmin() || data.get('actor_id', request.auth.uid) == request.auth.uid);
+    }
+
+    function isValidAiMessage(data) {
+      return isValidOptionalStringVal(data, 'content', 20000) &&
+        isValidOptionalStringVal(data, 'role', 40);
+    }
+
+    // ---------------------------------------------------------------
+    // Users (Privilege-escalation hardened)
+    // ---------------------------------------------------------------
+    match /users/{userId} {
+      allow read: if isActiveUser() && (isOwner(userId) || isAdmin());
+      allow create: if isActiveUser() && (
+        (isAdmin() && isValidAdminUserWrite(request.resource.data)) ||
+        (isOwner(userId) && isValidUserSelfCreate(request.resource.data))
+      );
+      allow update: if isActiveUser() &&
+        (resource.data.get('email', '').lower() != 'azrielcohenca@gmail.com' || isMasterAdmin()) && (
+          (isAdmin() && isValidAdminUserWrite(request.resource.data)) ||
+          (isOwner(userId) && isValidUserSelfUpdate(request.resource.data))
+        );
+      allow delete: if isAdmin() &&
+        resource.data.get('email', '').lower() != 'azrielcohenca@gmail.com';
+    }
+
+    // ---------------------------------------------------------------
+    // Roster & Committee Metadata
+    // ---------------------------------------------------------------
+    match /staff/{staffId} {
+      allow read: if isStaffOrVaad();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /vaad_members/{memberId} {
+      allow read: if isStaffOrVaad();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // Configuration & Reference Data (Admin Write, Active Read)
+    // ---------------------------------------------------------------
+    match /client_categories/{catId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /years/{yearId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /sessions/{sessionId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /statuses/{statusId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /vaad_choices/{choiceId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /custom_fields/{fieldId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /custom_field_definitions/{fieldId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // Core Admissions Collections
+    // ---------------------------------------------------------------
+    match /campers/{camperId} {
+      allow read: if isStaffOrVaad();
       allow create, update: if isStaff();
       allow delete: if isAdmin();
     }
 
-    // Statuses & Categories
-    match /statuses/{statusId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
-    }
-    
-    match /client_categories/{catId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+    match /camper_years/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
     }
 
-    // VAAD Choices & Votes
-    match /vaad_choices/{choiceId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+    match /camper_media/{mediaId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+
+    match /camper_messages/{messageId} {
+      allow read: if isStaffOrVaad();
+      allow create: if isStaffOrVaad() && isValidCamperMessage(request.resource.data);
+      allow update: if (isAdmin() || (isStaffOrVaad() && resource.data.get('author_id', resource.data.get('user_id', '')) == request.auth.uid)) &&
+        areImmutableFieldsUnchanged(['camper_id', 'kid_id', 'author_id', 'sender_id', 'user_id', 'created_at']);
+      allow delete: if isAdmin();
     }
 
     match /vaad_votes/{voteId} {
+      allow read: if isStaffOrVaad();
+      allow create: if isStaffOrVaad() && isValidVaadVote(request.resource.data);
+      allow update: if isStaffOrVaad() &&
+        isValidVaadVote(request.resource.data) &&
+        (
+          isAdmin() ||
+          resource.data.get('voter_id', '') == request.auth.uid ||
+          resource.data.get('user_id', '') == request.auth.uid
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /status_history/{historyId} {
+      allow read: if isStaffOrVaad();
+      allow create: if isStaff();
+      allow update, delete: if false; // Append-only history
+    }
+
+    match /exports/{exportId} {
       allow read: if isStaff();
+      allow create: if isStaff();
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /bunk_assignments/{docId} {
+      allow read: if isStaffOrVaad();
       allow create, update: if isStaff();
       allow delete: if isAdmin();
     }
 
-    // Audit Logs
-    match /audit_logs/{logId} {
-      allow read: if isAdmin();
-      allow create: if isAuthenticated();
-      allow update, delete: if false; // Append-only immutable log
+    match /custom_field_values/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
     }
 
-    // Custom Fields
-    match /custom_fields/{fieldId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+    // ---------------------------------------------------------------
+    // Canonical Audit Log (Append-only, Admin Read, No Update/Delete)
+    // ---------------------------------------------------------------
+    match /audit_log/{logId} {
+      allow read: if isAdmin();
+      allow create: if isActiveUser() && isValidAuditLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // Notifications
+    // ---------------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow read: if isActiveUser() && (
+        resource.data.get('user_id', '') == request.auth.uid || isAdmin()
+      );
+      allow create: if isStaff();
+      allow update: if isActiveUser() && (
+        isAdmin() || (
+          resource.data.get('user_id', '') == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'read_at'])
+        )
+      );
+      allow delete: if isActiveUser() && (
+        resource.data.get('user_id', '') == request.auth.uid || isAdmin()
+      );
+    }
+
+    // ---------------------------------------------------------------
+    // AI Conversations & Messages
+    // ---------------------------------------------------------------
+    match /ai_conversations/{convId} {
+      allow read: if isActiveUser() && (
+        resource.data.get('user_id', '') == request.auth.uid || isAdmin()
+      );
+      allow create: if isActiveUser() &&
+        request.resource.data.get('user_id', '') == request.auth.uid &&
+        isValidOptionalStringVal(request.resource.data, 'title', 200);
+      allow update: if isActiveUser() && (
+        isAdmin() || (
+          resource.data.get('user_id', '') == request.auth.uid &&
+          areImmutableFieldsUnchanged(['user_id', 'created_at']) &&
+          isValidOptionalStringVal(request.resource.data, 'title', 200)
+        )
+      );
+      allow delete: if isActiveUser() && (
+        resource.data.get('user_id', '') == request.auth.uid || isAdmin()
+      );
+    }
+
+    match /ai_messages/{msgId} {
+      allow read: if isActiveUser() && (
+        resource.data.get('user_id', '') == request.auth.uid || isAdmin()
+      );
+      allow create: if isActiveUser() &&
+        request.resource.data.get('user_id', '') == request.auth.uid &&
+        isValidAiMessage(request.resource.data);
+      allow update: if isAdmin() && isValidAiMessage(request.resource.data);
+      allow delete: if isActiveUser() && (
+        resource.data.get('user_id', '') == request.auth.uid || isAdmin()
+      );
+    }
+
+    // ---------------------------------------------------------------
+    // Legacy Adapter Collections (kept during Firebase migration)
+    // ---------------------------------------------------------------
+    match /kids/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /kid_contacts/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /kid_custom_fields/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /kid_documents/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /kid_notes/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /kid_photos/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /kid_transcripts/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /kid_voice_notes/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /contacts/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /documents/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /notes/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /photos/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /transcripts/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /voice_notes/{docId} {
+      allow read: if isStaffOrVaad();
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+    match /messages/{messageId} {
+      allow read: if isStaffOrVaad();
+      allow create: if isStaffOrVaad() && isValidCamperMessage(request.resource.data);
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+    match /chat_messages/{messageId} {
+      allow read: if isStaffOrVaad();
+      allow create: if isStaffOrVaad() && isValidCamperMessage(request.resource.data);
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // Default Deny All Other Paths
+    // ---------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

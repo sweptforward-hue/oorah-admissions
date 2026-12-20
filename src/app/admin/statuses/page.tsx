@@ -47,12 +47,11 @@ export default function StatusesPage() {
 
     setStatuses(prev => prev.map(s => s.id === id ? { ...s, active: !currentStatus } : s))
 
-    const hasSupabaseConfig = Boolean(
-      process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-    )
-    if (hasSupabaseConfig) {
-      await supabase.from('statuses').update({ active: !currentStatus }).eq('id', id)
+    const { error } = await supabase.from('statuses').update({ active: !currentStatus }).eq('id', id)
+    if (error) {
+      setStatuses(prev => prev.map(s => s.id === id ? { ...s, active: currentStatus } : s))
+      console.error('Failed to update status:', error)
+      alert(error.message || 'Failed to update status')
     }
   }
 
@@ -61,8 +60,9 @@ export default function StatusesPage() {
     if (!newStatusName.trim()) return
 
     const maxOrder = statuses.reduce((max, s) => Math.max(max, s.display_order), 0)
+    const tempId = String(Date.now())
     const newStatus: Status = {
-      id: String(Date.now()),
+      id: tempId,
       name: newStatusName.trim(),
       description: 'Custom status',
       display_order: maxOrder + 10,
@@ -75,17 +75,16 @@ export default function StatusesPage() {
     setNewStatusName('')
     setIsAdding(false)
 
-    const hasSupabaseConfig = Boolean(
-      process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-    )
-    if (hasSupabaseConfig) {
-      await supabase.from('statuses').insert({
-        name: newStatus.name,
-        display_order: newStatus.display_order,
-        active: true,
-        is_default: false
-      })
+    const { error } = await supabase.from('statuses').insert({
+      name: newStatus.name,
+      display_order: newStatus.display_order,
+      active: true,
+      is_default: false
+    })
+    if (error) {
+      setStatuses(prev => prev.filter(s => s.id !== tempId))
+      console.error('Failed to add status:', error)
+      alert(error.message || 'Failed to add status')
     }
   }
 

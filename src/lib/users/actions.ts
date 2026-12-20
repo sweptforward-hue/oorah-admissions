@@ -5,17 +5,14 @@ import { revalidatePath } from 'next/cache'
 import { UserWithVaadInfo } from '@/types/users'
 import { requireAdminRole } from '@/lib/auth/authorization'
 
+const MASTER_ADMIN_EMAIL = 'azrielcohenca@gmail.com'
+
+function isMasterAdminEmail(email?: string | null): boolean {
+  return Boolean(email && email.trim().toLowerCase() === MASTER_ADMIN_EMAIL)
+}
+
 export async function getUsersWithVaadInfo(): Promise<UserWithVaadInfo[]> {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig && process.env.NODE_ENV !== 'test') {
-    return []
-  }
-
   const supabase = createServerSupabaseClient()
 
   // Left join to vaad_members
@@ -56,17 +53,22 @@ export async function updateUser(
   data: { role?: string; active?: boolean }
 ) {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    revalidatePath('/admin/users')
-    return { success: true }
-  }
-
   const supabase = createServerSupabaseClient()
+
+  const { data: targetUser } = await supabase
+    .from('users')
+    .select('email, role, active')
+    .eq('id', userId)
+    .maybeSingle()
+
+  if (isMasterAdminEmail(targetUser?.email)) {
+    if (data.active === false) {
+      return { error: 'Cannot deactivate the master admin account' }
+    }
+    if (data.role !== undefined && data.role !== 'admin') {
+      return { error: 'Cannot demote the master admin account from admin' }
+    }
+  }
 
   const { error } = await supabase
     .from('users')
@@ -90,16 +92,6 @@ export async function updateVaadPermissions(
   data: { isVaadMember: boolean; canContribute: boolean; canVote: boolean }
 ) {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    revalidatePath('/admin/users')
-    return { success: true }
-  }
-
   const supabase = createServerSupabaseClient()
 
   if (!data.isVaadMember) {
@@ -139,12 +131,16 @@ export async function deleteUser(userId: string) {
     const admin = await requireAdminRole()
     const adminSupabase = createAdminClient()
 
-    // Retrieve user metadata for audit logging
+    // Retrieve user metadata for audit logging and master admin protection
     const { data: user } = await adminSupabase
       .from('users')
       .select('email, full_name, role')
       .eq('id', userId)
       .maybeSingle()
+
+    if (isMasterAdminEmail(user?.email)) {
+      return { success: false, error: 'Cannot delete the master admin account' }
+    }
 
     // 1. Remove associated VAAD seats and unlink staff profile
     await Promise.allSettled([

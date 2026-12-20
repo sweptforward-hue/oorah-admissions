@@ -28,23 +28,16 @@ export default function VaadMembersPage() {
   useEffect(() => {
     async function fetchMembers() {
       setLoading(true)
-      const hasSupabaseConfig = Boolean(
-        process.env.NEXT_PUBLIC_SUPABASE_URL &&
-        process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-      )
-
-      if (!hasSupabaseConfig && process.env.NODE_ENV !== 'test') {
-        setMembers([])
-        setLoading(false)
-        return
-      }
-
       try {
         const { data, error } = await supabase
           .from('vaad_members')
           .select('*, user:user_id(id, name, email)')
 
-        if (!error && data && data.length > 0) {
+        if (error) {
+          throw new Error(error.message || 'Failed to load VAAD members')
+        }
+
+        if (data && data.length > 0) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           setMembers(data.map((d: any) => ({
             ...d,
@@ -55,7 +48,8 @@ export default function VaadMembersPage() {
         } else {
           setMembers([])
         }
-      } catch {
+      } catch (err) {
+        console.error('Failed to load VAAD members:', err)
         setMembers([])
       } finally {
         setLoading(false)
@@ -71,12 +65,13 @@ export default function VaadMembersPage() {
         if (field === 'is_active' || field === 'can_contribute' || field === 'can_vote') {
           await toggleVaadMemberPermission(id, field, value)
         }
+        setMembers(prev => prev.map(m =>
+          m.id === id ? { ...m, [field]: value } : m
+        ))
       } catch (err) {
-        console.error(err)
+        console.error('Failed to update VAAD member permission:', err)
+        alert((err as Error).message || 'Failed to update permission')
       }
-      setMembers(members.map(m =>
-        m.id === id ? { ...m, [field]: value } : m
-      ))
     })
   }
 

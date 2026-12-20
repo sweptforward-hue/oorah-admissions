@@ -354,7 +354,7 @@ export function CamperDetailClient({
             showNotification('Attachment Error', res.error || 'Failed to attach document')
             return
           }
-          docUrl = res.driveFile?.webViewLink || `/api/media/proxy/${res.driveFile?.id || 'doc-proxy'}`
+          docUrl = res.driveFile?.webViewLink || (res.driveFile?.id ? `/api/media/proxy/${res.driveFile.id}` : '')
         }
         handleSendNote({
           type: 'document',
@@ -376,7 +376,7 @@ export function CamperDetailClient({
       handleSendNote({
         type: 'audio',
         name: audioName,
-        url: '/api/media/proxy/voice-sample-1',
+        url: '',
         durationSeconds: 15,
       })
       showNotification('Voice Note Recorded', 'Voice note recorded and attached to chat.')
@@ -1074,15 +1074,19 @@ export function CamperDetailClient({
                               <span className="text-base">📄</span>
                               <span className="font-medium text-slate-700 truncate">{m.attachment.name}</span>
                             </div>
-                            <a
-                              href={m.attachment.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              download={m.attachment.name}
-                              className="text-blue-600 hover:text-blue-800 font-medium underline flex-shrink-0"
-                            >
-                              Download
-                            </a>
+                            {m.attachment.url ? (
+                              <a
+                                href={m.attachment.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                download={m.attachment.name}
+                                className="text-blue-600 hover:text-blue-800 font-medium underline flex-shrink-0"
+                              >
+                                Download
+                              </a>
+                            ) : (
+                              <span className="text-slate-400 italic flex-shrink-0">Media unavailable</span>
+                            )}
                           </div>
                         )}
 
@@ -1095,21 +1099,29 @@ export function CamperDetailClient({
                                   <span className="text-slate-500 font-normal">({m.attachment.durationSeconds}s)</span>
                                 ) : null}
                               </span>
-                              <a
-                                href={m.attachment.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                download={m.attachment.name}
-                                className="text-blue-600 hover:text-blue-800 font-medium underline"
-                              >
-                                Download
-                              </a>
+                              {m.attachment.url ? (
+                                <a
+                                  href={m.attachment.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  download={m.attachment.name}
+                                  className="text-blue-600 hover:text-blue-800 font-medium underline"
+                                >
+                                  Download
+                                </a>
+                              ) : (
+                                <span className="text-slate-400 italic">Media unavailable</span>
+                              )}
                             </div>
-                            <audio controls className="w-full h-8 mt-1" data-testid="chat-audio-player">
-                              <source src={m.attachment.url} type="audio/webm" />
-                              <source src={m.attachment.url} type="audio/mpeg" />
-                              Your browser does not support audio playback.
-                            </audio>
+                            {m.attachment.url ? (
+                              <audio controls className="w-full h-8 mt-1" data-testid="chat-audio-player">
+                                <source src={m.attachment.url} type="audio/webm" />
+                                <source src={m.attachment.url} type="audio/mpeg" />
+                                Your browser does not support audio playback.
+                              </audio>
+                            ) : (
+                              <div className="text-slate-500 italic mt-1">No audio media available.</div>
+                            )}
                           </div>
                         )}
                       </div>

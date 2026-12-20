@@ -6,75 +6,60 @@ import { useRouter } from 'next/navigation'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { createBrowserClient } from '@/lib/supabase/client'
+import { signInWithEmail, signInWithGoogleSimple } from '@/lib/firebase/client'
+
+function getSafeNextPath(): string {
+  if (typeof window === 'undefined') return '/dashboard'
+  const raw = new URLSearchParams(window.location.search).get('next')
+  if (!raw) return '/dashboard'
+  const trimmed = raw.trim()
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\')
+  ) {
+    return '/dashboard'
+  }
+  return trimmed
+}
+
+async function createServerSession(idToken: string): Promise<void> {
+  const res = await fetch('/api/auth/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken }),
+  })
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(
+      typeof data?.error === 'string' && data.error
+        ? data.error
+        : 'Unable to establish a secure session.'
+    )
+  }
+}
 
 export default function LoginPage() {
   const router = useRouter()
-  const supabase = createBrowserClient()
   const [loadingProvider, setLoadingProvider] = useState<string | null>(null)
   const [emailLoading, setEmailLoading] = useState(false)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [isSignUp, setIsSignUp] = useState(false)
-  const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (typeof window === 'undefined') return
-
-    // 1. Check for error parameters in query string
     const params = new URLSearchParams(window.location.search)
-    const urlError = params.get('error')
-    const urlErrorDesc = params.get('error_description')
-    if (urlError || urlErrorDesc) {
+    const urlError = params.get('error_description') || params.get('error')
+    if (urlError) {
       queueMicrotask(() => {
-        setError(urlErrorDesc || urlError)
+        setError(urlError)
       })
     }
+  }, [])
 
-    // 2. Check for OAuth hash parameters (implicit flow)
-    if (window.location.hash) {
-      const hashParams = new URLSearchParams(window.location.hash.substring(1))
-      const hashError = hashParams.get('error_description') || hashParams.get('error')
-      if (hashError) {
-        queueMicrotask(() => {
-          setError(hashError)
-        })
-      } else if (hashParams.get('access_token')) {
-        const accessToken = hashParams.get('access_token')!
-        const refreshToken = hashParams.get('refresh_token') || ''
-        supabase.auth.setSession({
-          access_token: accessToken,
-          refresh_token: refreshToken,
-        }).then(() => {
-          const params = new URLSearchParams(window.location.search)
-          const next = params.get('next') || '/dashboard'
-          router.push(next)
-          router.refresh()
-        }).catch(() => {
-          const params = new URLSearchParams(window.location.search)
-          const next = params.get('next') || '/dashboard'
-          router.push(next)
-        })
-      }
-    }
-
-    // Listen for auth state changes (e.g. if OAuth finishes on client)
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION')) {
-        const params = new URLSearchParams(window.location.search)
-        const next = params.get('next') || '/dashboard'
-        router.push(next)
-        router.refresh()
-      }
-    })
-
-    return () => {
-      subscription.unsubscribe()
-    }
-  }, [router, supabase])
-
-  const handleEmailAuth = async (e: React.FormEvent) => {
+  const handleEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!email || !password) {
       setError('Please provide both email and password.')
@@ -83,60 +68,43 @@ export default function LoginPage() {
 
     setEmailLoading(true)
     setError(null)
-    setMessage(null)
 
     try {
-      if (isSignUp) {
-        const { error: signUpError } = await supabase.auth.signUp({
-          email,
-          password,
-        })
-        if (signUpError) {
-          setError(signUpError.message)
-        } else {
-          setMessage('Account created! Please check your email for confirmation or sign in.')
-        }
-      } else {
-        const { error: signInError } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        })
-        if (signInError) {
-          setError(signInError.message)
-        } else {
-          const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null
-          const next = searchParams?.get('next') || '/dashboard'
-          router.push(next)
-          router.refresh()
-        }
-      }
+      const credential = await signInWithEmail(email.trim(), password)
+      const idToken = await credential.user.getIdToken()
+      await createServerSession(idToken)
+      const next = getSafeNextPath()
+      router.push(next)
+      router.refresh()
     } catch (err: unknown) {
-      setError((err as Error).message || 'Authentication failed')
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Authentication failed. Please check your credentials.'
+      setError(message)
     } finally {
       setEmailLoading(false)
     }
   }
 
-  const handleOAuthSignIn = async (provider: 'google') => {
-    setLoadingProvider(provider)
+  const handleGoogleSignIn = async () => {
+    setLoadingProvider('google')
     setError(null)
-    setMessage(null)
 
-    const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null
-    const nextDestination = searchParams?.get('next') || '/dashboard'
-
-    const options: {
-      redirectTo: string
-    } = {
-      redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(nextDestination)}`,
-    }
-
-    const { error: signInError } = await supabase.auth.signInWithOAuth({
-      provider,
-      options,
-    })
-    if (signInError) {
-      setError(signInError.message)
+    try {
+      const credential = await signInWithGoogleSimple()
+      const idToken = await credential.user.getIdToken()
+      await createServerSession(idToken)
+      const next = getSafeNextPath()
+      router.push(next)
+      router.refresh()
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Google sign-in failed.'
+      setError(message)
+    } finally {
       setLoadingProvider(null)
     }
   }
@@ -163,14 +131,9 @@ export default function LoginPage() {
                 {error}
               </div>
             )}
-            {message && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-md text-xs text-emerald-700">
-                {message}
-              </div>
-            )}
 
             {/* Email / Password Sign In */}
-            <form onSubmit={handleEmailAuth} className="space-y-3">
+            <form onSubmit={handleEmailSignIn} className="space-y-3">
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-slate-700 block">Email</label>
                 <Input
@@ -199,30 +162,8 @@ export default function LoginPage() {
                 className="w-full h-11 bg-slate-900 hover:bg-slate-800 text-white font-medium text-sm transition-colors shadow-sm"
                 disabled={emailLoading || loadingProvider !== null}
               >
-                {emailLoading
-                  ? isSignUp
-                    ? 'Creating Account...'
-                    : 'Signing In...'
-                  : isSignUp
-                  ? 'Sign Up with Email'
-                  : 'Sign In with Email'}
+                {emailLoading ? 'Signing In...' : 'Sign In with Email'}
               </Button>
-
-              <div className="text-center pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsSignUp(!isSignUp)
-                    setError(null)
-                    setMessage(null)
-                  }}
-                  className="text-xs text-blue-600 hover:text-blue-800 hover:underline"
-                >
-                  {isSignUp
-                    ? 'Already have an account? Sign in'
-                    : "Don't have an account? Sign up with email"}
-                </button>
-              </div>
             </form>
 
             {/* Divider */}
@@ -235,13 +176,13 @@ export default function LoginPage() {
               </div>
             </div>
 
-            {/* Single Official Google Sign In */}
+            {/* Standard Google Identity Sign In */}
             <div className="space-y-3">
               <Button
                 variant="outline"
                 type="button"
                 className="w-full h-11 flex items-center justify-center gap-3 text-sm font-medium border-slate-300 hover:bg-slate-50 transition-colors shadow-sm"
-                onClick={() => handleOAuthSignIn('google')}
+                onClick={handleGoogleSignIn}
                 disabled={loadingProvider !== null || emailLoading}
               >
                 <svg className="w-5 h-5" viewBox="0 0 24 24">
@@ -269,7 +210,7 @@ export default function LoginPage() {
             <div className="p-3 bg-slate-50 border rounded-lg text-xs text-slate-500 space-y-1">
               <div className="font-semibold text-slate-700">Google Authentication Note:</div>
               <p>
-                Staff sign-in uses standard Google authentication (profile & email) with zero verification barriers. Document and contract storage is securely handled via the backend service integration scoped to <code className="bg-slate-200 px-1 py-0.5 rounded text-slate-800">drive.file</code>.
+                Staff sign-in uses standard Google identity authentication (<code className="bg-slate-200 px-1 py-0.5 rounded text-slate-800">email</code>, <code className="bg-slate-200 px-1 py-0.5 rounded text-slate-800">profile</code>, <code className="bg-slate-200 px-1 py-0.5 rounded text-slate-800">openid</code>) only.
               </p>
             </div>
           </CardContent>

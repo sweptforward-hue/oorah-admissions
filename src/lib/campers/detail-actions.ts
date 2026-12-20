@@ -159,6 +159,10 @@ export async function sendChatMessage(
         insertedRecord = data
       } else {
         console.error('Error sending chat message:', insertError || error)
+        return {
+          success: false,
+          error: (error as { message?: string })?.message || (insertError as { message?: string })?.message || 'Failed to save chat message',
+        }
       }
     }
 
@@ -171,25 +175,14 @@ export async function sendChatMessage(
         content: trimmedContent,
         attachment: attachment || null,
         tagged_users: finalTaggedUsers,
-        chat_message_id: insertedRecord?.id || null,
+        chat_message_id: insertedRecord.id,
       },
     })
 
     revalidatePath(`/campers/${kidId}`)
     return {
       success: true,
-      message: insertedRecord || {
-        id: `msg-${Date.now()}`,
-        kid_id: kidId,
-        author_id: actorId,
-        content: trimmedContent,
-        audio_url: audioUrl,
-        attachment_url: attachment?.url || null,
-        attachment_type: attachment?.type || null,
-        attachment_name: attachment?.name || null,
-        duration_seconds: durationSeconds,
-        tagged_users: finalTaggedUsers,
-      },
+      message: insertedRecord,
     }
   } catch (err: unknown) {
     return { success: false, error: (err as Error)?.message || 'Failed to send chat message' }
@@ -347,8 +340,6 @@ export async function deleteDocumentAction(
   }
 }
 
-const userVotesMemory = new Set<string>()
-
 export async function castVaadVoteAction(kidId: string, choiceLabel: 'Accept' | 'Reject' | 'Abstain' | 'Request Interview') {
   try {
     const actor = await getCurrentUser()
@@ -356,76 +347,88 @@ export async function castVaadVoteAction(kidId: string, choiceLabel: 'Accept' | 
       return { success: false, error: 'Unauthorized: Authentication required' }
     }
 
-    const voteKey = `${actor.id}_${kidId}`
-    if (userVotesMemory.has(voteKey)) {
-      return { success: false, error: 'You should only be able to vote once. You have already cast a vote for this applicant.' }
-    }
-
-    const hasSupabaseConfig = Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL)
-    if (!hasSupabaseConfig) {
-      userVotesMemory.add(voteKey)
-      revalidatePath(`/campers/${kidId}`)
-      return { success: true }
-    }
-
     const supabase = createServerSupabaseClient()
 
     // Check if user has already voted on this camper
-    try {
-      const { data: existingVote } = await supabase
-        .from('vaad_votes')
-        .select('id')
-        .eq('kid_id', kidId)
-        .eq('voter_id', actor.id)
-        .maybeSingle()
+    const { data: existingVote, error: existingVoteError } = await supabase
+      .from('vaad_votes')
+      .select('id')
+      .eq('kid_id', kidId)
+      .eq('voter_id', actor.id)
+      .maybeSingle()
 
-      if (existingVote) {
-        userVotesMemory.add(voteKey)
-        return { success: false, error: 'You should only be able to vote once. You have already cast a vote for this applicant.' }
-      }
-    } catch {}
+    if (existingVoteError) {
+      return { success: false, error: `Failed to verify existing vote: ${existingVoteError.message}` }
+    }
 
-    let { data: choice } = await supabase
+    if (existingVote) {
+      return { success: false, error: 'You should only be able to vote once. You have already cast a vote for this applicant.' }
+    }
+
+    // Resolve voting choice using case-insensitive match via Firestore adapter
+    let { data: choice, error: choiceError } = await supabase
       .from('vaad_choices')
       .select('id')
-      .ilike('label', `%${choiceLabel}%`)
+      .ilike('label', choiceLabel)
       .limit(1)
-      .single()
+      .maybeSingle()
+
+    if (choiceError) {
+      return { success: false, error: `Failed to look up voting choice: ${choiceError.message}` }
+    }
 
     if (!choice) {
-      const { data: newChoice } = await supabase
+      const { data: partialChoice, error: partialError } = await supabase
+        .from('vaad_choices')
+        .select('id')
+        .ilike('label', `%${choiceLabel}%`)
+        .limit(1)
+        .maybeSingle()
+
+      if (partialError) {
+        return { success: false, error: `Failed to look up voting choice: ${partialError.message}` }
+      }
+      choice = partialChoice
+    }
+
+    if (!choice) {
+      const { data: newChoice, error: insertChoiceError } = await supabase
         .from('vaad_choices')
         .insert({ label: choiceLabel, action: choiceLabel.toLowerCase().replace(/\s+/g, '_'), active: true })
         .select('id')
         .single()
+
+      if (insertChoiceError || !newChoice) {
+        return { success: false, error: `Failed to create voting choice: ${insertChoiceError?.message || 'Unknown error'}` }
+      }
       choice = newChoice
     }
 
-    if (choice?.id) {
-      try {
-        await submitVote(supabase, kidId, choice.id)
-      } catch (e: unknown) {
-        const errMsg = (e as Error)?.message || ''
-        if (errMsg.includes('Duplicate vote') || errMsg.includes('vote once') || errMsg.includes('already voted')) {
-          userVotesMemory.add(voteKey)
-          return { success: false, error: 'You should only be able to vote once. You have already cast a vote for this applicant.' }
-        }
-        console.warn('RPC submit_vaad_vote failed or bypassed in test environment:', e)
-      }
+    if (!choice?.id) {
+      return { success: false, error: `Voting choice "${choiceLabel}" could not be resolved.` }
     }
 
-    userVotesMemory.add(voteKey)
+    try {
+      await submitVote(supabase, kidId, choice.id)
+    } catch (e: unknown) {
+      const errMsg = (e as Error)?.message || 'Failed to submit VAAD vote'
+      if (errMsg.includes('Duplicate vote') || errMsg.includes('vote once') || errMsg.includes('already voted')) {
+        return { success: false, error: 'You should only be able to vote once. You have already cast a vote for this applicant.' }
+      }
+      return { success: false, error: errMsg }
+    }
 
     const actorId = actor.id
-    try {
-      await supabase.from('audit_log').insert({
-        actor_id: actorId,
-        action: `VAAD_VOTE_${choiceLabel.toUpperCase().replace(/\s+/g, '_')}`,
-        entity_type: 'kid',
-        entity_id: kidId,
-        details: { choice: choiceLabel }
-      })
-    } catch {}
+    const { error: auditError } = await supabase.from('audit_log').insert({
+      actor_id: actorId,
+      action: `VAAD_VOTE_${choiceLabel.toUpperCase().replace(/\s+/g, '_')}`,
+      entity_type: 'kid',
+      entity_id: kidId,
+      details: { choice: choiceLabel }
+    })
+    if (auditError) {
+      console.error('Failed to write VAAD vote audit log:', auditError)
+    }
 
     revalidatePath(`/campers/${kidId}`)
     return { success: true }

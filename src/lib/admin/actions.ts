@@ -7,6 +7,18 @@ import { verifyDriveConnection, uploadFileToDrive } from '@/lib/google/drive'
 import { generateCSVString } from '@/lib/exports/csv'
 import { createGoogleSpreadsheet, ExportData } from '@/lib/google/sheets'
 
+const MASTER_ADMIN_EMAIL = 'azrielcohenca@gmail.com'
+
+function isMasterAdminEmail(email?: string | null): boolean {
+  return Boolean(email && email.trim().toLowerCase() === MASTER_ADMIN_EMAIL)
+}
+
+function assertNotMasterAdmin(email: string | null | undefined, action: string) {
+  if (isMasterAdminEmail(email)) {
+    throw new Error(`Master admin account (${MASTER_ADMIN_EMAIL}) cannot be ${action}.`)
+  }
+}
+
 // VAAD Members
 export async function toggleVaadMemberPermission(
   memberId: string,
@@ -14,16 +26,30 @@ export async function toggleVaadMemberPermission(
   value: boolean
 ) {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    return { success: true }
-  }
-
   const supabase = createServerSupabaseClient()
+
+  // Master admin protection: prevent deactivating master admin
+  if (field === 'is_active' && value === false) {
+    const { data: member } = await supabase
+      .from('vaad_members')
+      .select('id, user_id, email')
+      .eq('id', memberId)
+      .maybeSingle()
+
+    if (member) {
+      assertNotMasterAdmin(member.email as string | null | undefined, 'deactivated')
+
+      if (member.user_id) {
+        const { data: userRecord } = await supabase
+          .from('users')
+          .select('id, email')
+          .eq('id', member.user_id)
+          .maybeSingle()
+
+        assertNotMasterAdmin(userRecord?.email as string | null | undefined, 'deactivated')
+      }
+    }
+  }
 
   // Determine actual column name in vaad_members table
   const updateData: Record<string, boolean | string> = {
@@ -32,6 +58,7 @@ export async function toggleVaadMemberPermission(
 
   if (field === 'is_active') {
     updateData.active = value
+    updateData.is_active = value
   } else {
     updateData[field] = value
   }
@@ -51,88 +78,60 @@ export async function toggleVaadMemberPermission(
 
 // Operational Years
 export async function getYears(): Promise<Array<{ id: string; name: string; is_active: boolean; is_default: boolean; year: number }>> {
-  try {
-    const hasSupabaseConfig = Boolean(
-      process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-    )
+  await requireAdminRole()
+  const supabase = createServerSupabaseClient()
+  let { data, error } = await supabase
+    .from('years')
+    .select('*')
+    .order('created_at', { ascending: false })
 
-    if (!hasSupabaseConfig) {
-      return []
-    }
+  if (error) {
+    const fallback = await supabase.from('years').select('*')
+    data = fallback.data
+    error = fallback.error
+  }
 
-    const supabase = createServerSupabaseClient()
-    let { data, error } = await supabase
-      .from('years')
-      .select('*')
-      .order('created_at', { ascending: false })
+  if (error) {
+    throw new Error(`Failed to load years: ${error.message}`)
+  }
 
-    if (error) {
-      // Fallback ordering if created_at does not exist
-      const fallback = await supabase.from('years').select('*')
-      data = fallback.data
-      error = fallback.error
-    }
-
-    if (error || !data || data.length === 0) {
-      return []
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return data.map((item: any) => {
-      const yearNum = typeof item.year === 'number'
-        ? item.year
-        : (parseInt(String(item.name || '').replace(/\D/g, ''), 10) || new Date().getFullYear())
-
-      return {
-        id: String(item.id),
-        name: item.name || `Summer ${yearNum}`,
-        is_active: Boolean(item.is_active ?? item.active ?? true),
-        is_default: Boolean(item.is_default ?? false),
-        year: yearNum
-      }
-    })
-  } catch (err) {
-    console.error('Error in getYears:', err)
+  if (!data || data.length === 0) {
     return []
   }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return data.map((item: any) => {
+    const yearNum = typeof item.year === 'number'
+      ? item.year
+      : (parseInt(String(item.name || '').replace(/\D/g, ''), 10) || new Date().getFullYear())
+
+    return {
+      id: String(item.id),
+      name: item.name || `Summer ${yearNum}`,
+      is_active: Boolean(item.is_active ?? item.active ?? true),
+      is_default: Boolean(item.is_default ?? false),
+      year: yearNum
+    }
+  })
 }
 
 export async function createYear(yearName: string) {
   await requireAdminRole()
   const yearNum = parseInt(yearName.replace(/\D/g, ''), 10) || new Date().getFullYear() + 1
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    return { id: String(Date.now()), year: yearNum, is_active: true }
-  }
-
-  const supabase = createServerSupabaseClient()
   const formattedName = yearName.startsWith('Summer ') ? yearName : `Summer ${yearName}`
-  let { data, error } = await supabase
+  const supabase = createServerSupabaseClient()
+
+  const { data, error } = await supabase
     .from('years')
     .insert({
       name: formattedName,
-      is_active: true
+      year: yearNum,
+      is_active: true,
+      is_default: false,
+      created_at: new Date().toISOString()
     })
     .select()
     .single()
-
-  if (error && (error.message.includes("'name'") || error.message.includes("column \"name\""))) {
-    const res = await supabase
-      .from('years')
-      .insert({
-        year: yearNum,
-        is_active: true
-      })
-      .select()
-      .single()
-    data = res.data
-    error = res.error
-  }
 
   if (error) {
     throw new Error(`Failed to create year: ${error.message}`)
@@ -144,20 +143,12 @@ export async function createYear(yearName: string) {
 
 export async function updateYear(id: string, data: { year?: number; is_active?: boolean }) {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    return { success: true }
-  }
-
   const supabase = createServerSupabaseClient()
   const { error } = await supabase
     .from('years')
     .update({
-      ...data
+      ...data,
+      updated_at: new Date().toISOString()
     })
     .eq('id', id)
 
@@ -171,68 +162,49 @@ export async function updateYear(id: string, data: { year?: number; is_active?: 
 
 // Camp Sessions
 export async function getSessions(): Promise<Array<{ id: string; name: string; yearName: string; startDate: string; endDate: string }>> {
-  try {
-    const hasSupabaseConfig = Boolean(
-      process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-    )
-
-    if (!hasSupabaseConfig) {
-      return []
-    }
-
-    const supabase = createServerSupabaseClient()
-    const { data, error } = await supabase
+  await requireAdminRole()
+  const supabase = createServerSupabaseClient()
+  const [{ data, error }, { data: yearsData }] = await Promise.all([
+    supabase
       .from('sessions')
-      .select('*, years(name, year)')
-      .order('name', { ascending: true })
+      .select('*')
+      .order('name', { ascending: true }),
+    supabase.from('years').select('id, name, year')
+  ])
 
-    if (error) {
-      // Fallback query if relation join is unsupported
-      const { data: simpleData, error: simpleErr } = await supabase
-        .from('sessions')
-        .select('*')
-        .order('name', { ascending: true })
+  if (error) {
+    throw new Error(`Failed to load sessions: ${error.message}`)
+  }
 
-      if (simpleErr || !simpleData || simpleData.length === 0) {
-        return []
-      }
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      return simpleData.map((item: any) => ({
-        id: String(item.id),
-        name: item.name || '',
-        yearName: item.year_name || 'Summer 2025',
-        startDate: item.start_date || '',
-        endDate: item.end_date || ''
-      }))
-    }
-
-    if (!data || data.length === 0) {
-      return []
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return data.map((item: any) => {
-      let yearName = 'Summer 2025'
-      if (item.years) {
-        yearName = item.years.name || (item.years.year ? `Summer ${item.years.year}` : yearName)
-      } else if (item.year_name) {
-        yearName = item.year_name
-      }
-
-      return {
-        id: String(item.id),
-        name: item.name || '',
-        yearName,
-        startDate: item.start_date || '',
-        endDate: item.end_date || ''
-      }
-    })
-  } catch (err) {
-    console.error('Error in getSessions:', err)
+  if (!data || data.length === 0) {
     return []
   }
+
+  const yearsById = new Map<string, { name?: string; year?: number }>()
+  for (const yr of (yearsData || []) as Array<{ id: string; name?: string; year?: number }>) {
+    yearsById.set(String(yr.id), yr)
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return data.map((item: any) => {
+    let yearName = ''
+    const linkedYear = item.year_id ? yearsById.get(String(item.year_id)) : undefined
+    if (linkedYear) {
+      yearName = linkedYear.name || (linkedYear.year ? `Summer ${linkedYear.year}` : '')
+    } else if (item.years) {
+      yearName = item.years.name || (item.years.year ? `Summer ${item.years.year}` : '')
+    } else if (item.year_name) {
+      yearName = String(item.year_name)
+    }
+
+    return {
+      id: String(item.id),
+      name: item.name || '',
+      yearName,
+      startDate: item.start_date || '',
+      endDate: item.end_date || ''
+    }
+  })
 }
 
 export async function createSession(sessionData: {
@@ -241,15 +213,6 @@ export async function createSession(sessionData: {
   end_date: string
 }) {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    return { id: String(Date.now()), ...sessionData, active: true }
-  }
-
   const supabase = createServerSupabaseClient()
   const { data, error } = await supabase
     .from('sessions')
@@ -257,7 +220,8 @@ export async function createSession(sessionData: {
       name: sessionData.name,
       start_date: sessionData.start_date,
       end_date: sessionData.end_date,
-      active: true
+      active: true,
+      created_at: new Date().toISOString()
     })
     .select()
     .single()
@@ -272,21 +236,13 @@ export async function createSession(sessionData: {
 
 export async function updateSessionSchedule(id: string, start_date: string, end_date: string) {
   await requireAdminRole()
-  const hasSupabaseConfig = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !== 'http://localhost:54321'
-  )
-
-  if (!hasSupabaseConfig) {
-    return { success: true }
-  }
-
   const supabase = createServerSupabaseClient()
   const { error } = await supabase
     .from('sessions')
     .update({
       start_date,
-      end_date
+      end_date,
+      updated_at: new Date().toISOString()
     })
     .eq('id', id)
 
@@ -348,22 +304,24 @@ export async function triggerExport(exportType: 'Sheets' | 'CSV' | 'Drive Archiv
       status: 'completed',
       format: exportType === 'CSV' ? 'csv' : 'sheets',
       file_url: generatedFileUrl,
-      requested_by: actorId
+      requested_by: actorId,
+      created_at: new Date().toISOString()
     })
     .select()
     .single()
+
+  if (error) {
+    throw new Error(`Failed to record export job: ${error.message}`)
+  }
 
   await supabase.from('audit_log').insert({
     actor_id: actorId,
     action: 'DATA_EXPORT',
     entity_type: 'export_job',
-    entity_id: data?.id || String(Date.now()),
-    details: { destination: exportType, file_url: generatedFileUrl }
+    entity_id: data.id,
+    details: { destination: exportType, file_url: generatedFileUrl },
+    created_at: new Date().toISOString()
   })
-
-  if (error) {
-    console.error('Export error:', error)
-  }
 
   revalidatePath('/admin/exports')
   return { success: true, fileUrl: generatedFileUrl }
@@ -375,12 +333,17 @@ export async function updateDriveFolder(folderId: string) {
   const actorId = actor.id
   const supabase = createServerSupabaseClient()
 
-  await supabase.from('audit_log').insert({
+  const { error } = await supabase.from('audit_log').insert({
     actor_id: actorId,
     action: 'UPDATE_STORAGE_FOLDER',
     entity_type: 'system_settings',
-    details: { drive_folder_id: folderId }
+    details: { drive_folder_id: folderId },
+    created_at: new Date().toISOString()
   })
+
+  if (error) {
+    throw new Error(`Failed to update storage folder setting: ${error.message}`)
+  }
 
   revalidatePath('/admin/storage')
   return { success: true }
